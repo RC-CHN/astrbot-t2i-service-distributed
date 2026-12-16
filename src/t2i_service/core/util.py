@@ -69,6 +69,15 @@ def cleanup_expired_files(
     return cleanup_count
 
 
+def utf8_byte_length(text: str) -> int:
+    """Return UTF-8 byte length without allocating a full-size temporary buffer."""
+    if text.isascii():
+        return len(text)
+    if len(text) <= 65536:
+        return len(text.encode("utf-8"))
+    return sum(len(text[i : i + 65536].encode("utf-8")) for i in range(0, len(text), 65536))
+
+
 def generate_data_path(suffix: str = "html", namespace: str = "default") -> tuple[str, str]:
     os.makedirs("data", exist_ok=True)
     # 同时返回相对和绝对路径

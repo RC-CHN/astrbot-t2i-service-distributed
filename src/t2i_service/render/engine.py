@@ -1,7 +1,11 @@
 import asyncio
 import math
 import re
+import sys
+import threading
 import time
+import types
+from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
@@ -15,7 +19,7 @@ from typing_extensions import TypedDict
 
 from ..config import settings
 from ..core.concurrency import complete_before_cancel
-from ..core.util import generate_data_path
+from ..core.util import generate_data_path, utf8_byte_length
 from ..observability.metrics import (
     BROWSER_CONNECTED,
     BROWSER_ROTATIONS,
@@ -28,6 +32,124 @@ from ..observability.metrics import (
     RENDER_REQUESTS,
     RENDER_VIEWPORT_PIXELS,
 )
+
+
+_JINJA_ENV = SandboxedEnvironment()
+_TEMPLATE_CACHE_LOCK = threading.Lock()
+_TEMPLATE_CACHE: OrderedDict[str, tuple[object, int]] = OrderedDict()
+_TEMPLATE_CACHE_BYTES = 0
+_TEMPLATE_CACHE_MAX_ENTRIES = 64
+_TEMPLATE_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_TEMPLATE_CACHE_MAX_ITEM_BYTES = 4 * 1024 * 1024
+
+_VIEWPORT_WIDTH_RE = re.compile(
+    r'<meta\s+[^>]*name=["\']viewport["\'][^>]*'
+    r'content=["\'][^"\']*width\s*=\s*(\d+)[^"\']*["\'][^>]*>',
+    re.IGNORECASE,
+)
+_VIEWPORT_HEIGHT_RE = re.compile(
+    r'<meta\s+[^>]*name=["\']viewport["\'][^>]*'
+    r'content=["\'][^"\']*height\s*=\s*(\d+)[^"\']*["\'][^>]*>',
+    re.IGNORECASE,
+)
+
+_WAIT_AND_MEASURE_SCRIPT = """async (budget) => {
+    const waitImages = () => Promise.all(Array.from(document.images, image => image.complete
+        ? Promise.resolve() : new Promise(resolve => {
+            image.addEventListener('load', resolve, {once: true});
+            image.addEventListener('error', resolve, {once: true});
+        })));
+    const waitAllAssets = async () => {
+        if (document.readyState !== 'complete') {
+            await new Promise(resolve => window.addEventListener('load', resolve, {once: true}));
+        }
+        void document.body?.offsetHeight;
+        await Promise.all([document.fonts.ready, waitImages()]);
+        // Recheck once after initial settlement in case load handlers or fonts triggered new loads.
+        void document.body?.offsetHeight;
+        await Promise.all([document.fonts.ready, waitImages()]);
+        return true;
+    };
+    const ready = await Promise.race([
+        waitAllAssets(),
+        new Promise(resolve => setTimeout(() => resolve(false), budget)),
+    ]);
+    if (!ready) {
+        window.stop();
+    }
+    return {
+        ready,
+        width: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0),
+        height: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0),
+    };
+}"""
+
+_ASSETS_READY_PREDICATE = (
+    "() => { void document.body?.offsetHeight; "
+    "return document.readyState === 'complete' "
+    "&& document.fonts.status === 'loaded' "
+    "&& Array.from(document.images).every(i => i.complete); }"
+)
+
+_STOP_AND_MEASURE_SCRIPT = """(stop) => {
+    if (stop) {
+        window.stop();
+    }
+    return {
+        ready: !stop,
+        width: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0),
+        height: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0),
+    };
+}"""
+
+
+def _code_size(code: types.CodeType) -> int:
+    total = sys.getsizeof(code) + sys.getsizeof(code.co_code)
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            total += _code_size(const)
+        elif isinstance(const, (str, bytes)):
+            total += sys.getsizeof(const)
+    return total
+
+
+def _template_retained_bytes(template: str, compiled) -> int:
+    # Account for both the Python Unicode key (UCS-1/2/4) and compiled bytecode/constants.
+    size = sys.getsizeof(template)
+    code = getattr(getattr(compiled, "root_render_func", None), "__code__", None)
+    if isinstance(code, types.CodeType):
+        size += _code_size(code)
+    return size
+
+
+def _get_cached_template(template: str):
+    if sys.getsizeof(template) > _TEMPLATE_CACHE_MAX_ITEM_BYTES:
+        return None
+    with _TEMPLATE_CACHE_LOCK:
+        entry = _TEMPLATE_CACHE.get(template)
+        if entry is not None:
+            _TEMPLATE_CACHE.move_to_end(template)
+            return entry[0]
+    return None
+
+
+def _store_cached_template(template: str, compiled) -> None:
+    global _TEMPLATE_CACHE_BYTES
+    retained = _template_retained_bytes(template, compiled)
+    if retained > _TEMPLATE_CACHE_MAX_ITEM_BYTES or retained > _TEMPLATE_CACHE_MAX_BYTES:
+        return
+    with _TEMPLATE_CACHE_LOCK:
+        if template in _TEMPLATE_CACHE:
+            _TEMPLATE_CACHE.move_to_end(template)
+            return
+        _TEMPLATE_CACHE[template] = (compiled, retained)
+        _TEMPLATE_CACHE_BYTES += retained
+        while (
+            len(_TEMPLATE_CACHE) > _TEMPLATE_CACHE_MAX_ENTRIES
+            or _TEMPLATE_CACHE_BYTES > _TEMPLATE_CACHE_MAX_BYTES
+        ):
+            _, (_, evicted_size) = _TEMPLATE_CACHE.popitem(last=False)
+            _TEMPLATE_CACHE_BYTES -= evicted_size
 
 
 class RenderError(Exception):
@@ -220,21 +342,29 @@ class Text2ImgRender:
             await self._stop_driver_locked()
 
     def _validate_html(self, html):
-        size = len(html.encode("utf-8"))
+        size = utf8_byte_length(html)
         if size > self.config.RENDER_MAX_HTML_BYTES:
             raise RenderLimitError("HTML exceeds configured byte limit",
                 budget="html_bytes", actual=size, limit=self.config.RENDER_MAX_HTML_BYTES)
+        return size
 
     def render_template(self, template: str, data: dict) -> str:
         self._validate_html(template)
+        compiled = _get_cached_template(template)
+        cache_hit = compiled is not None
+        if not cache_hit:
+            compiled = _JINJA_ENV.from_string(template)
         # Stream output so repeated template blocks cannot build an unbounded result.
         chunks, size = [], 0
-        for chunk in SandboxedEnvironment().from_string(template).generate(data):
-            size += len(chunk.encode("utf-8"))
+        for chunk in compiled.generate(data):
+            size += utf8_byte_length(chunk)
             if size > self.config.RENDER_MAX_HTML_BYTES:
                 raise RenderLimitError("rendered template exceeds HTML byte limit",
                     budget="template_bytes", actual=size, limit=self.config.RENDER_MAX_HTML_BYTES)
             chunks.append(chunk)
+        # Only retain templates that completed rendering within budget and sandbox rules.
+        if not cache_hit:
+            _store_cached_template(template, compiled)
         return "".join(chunks)
 
     async def from_jinja_template(self, template: str, data: dict) -> tuple[str, str]:
@@ -271,19 +401,11 @@ class Text2ImgRender:
 
             # 尝试解析宽度和高度（允许任意顺序出现在 content 中）
             if viewport_width is None:
-                pattern = (
-                    r'<meta\s+[^>]*name=["\']viewport["\'][^>]*'
-                    r'content=["\'][^"\']*width\s*=\s*(\d+)[^"\']*["\'][^>]*>'
-                )
-                if m := re.search(pattern, head_snippet, re.IGNORECASE):
+                if m := _VIEWPORT_WIDTH_RE.search(head_snippet):
                     viewport_width = int(m[1])
 
             if viewport_height is None:
-                pattern = (
-                    r'<meta\s+[^>]*name=["\']viewport["\'][^>]*'
-                    r'content=["\'][^"\']*height\s*=\s*(\d+)[^"\']*["\'][^>]*>'
-                )
-                if m := re.search(pattern, head_snippet, re.IGNORECASE):
+                if m := _VIEWPORT_HEIGHT_RE.search(head_snippet):
                     viewport_height = int(m[1])
         except (re.error, ValueError) as e:
             logger.debug(f"Adjust viewport from meta tag failed: {e}")
@@ -366,34 +488,26 @@ class Text2ImgRender:
             with suppress(Exception):
                 RENDER_ACTIVE_PAGES.inc()
             # DOM readiness is independent of analytics/polling connections. Wait for
-            # useful assets for a bounded time instead of requiring network silence.
+            # load, fonts, and images up to one bounded budget, then measure in the
+            # same IPC roundtrip so static pages avoid redundant waits.
             await page.set_content(html, wait_until="domcontentloaded", timeout=self.config.RENDER_TIMEOUT * 1000)
-            asset_start = time.monotonic()
-            try:
-                await page.wait_for_load_state("load", timeout=max(1, self.config.RENDER_ASSET_TIMEOUT_MS))
-            except PlaywrightTimeout:
-                pass
-            remaining = max(0, self.config.RENDER_ASSET_TIMEOUT_MS - (time.monotonic() - asset_start) * 1000)
-            assets_ready = await page.evaluate("""async (budget) => {
-                const images = Array.from(document.images, image => image.complete
-                    ? Promise.resolve() : new Promise(resolve => {
-                        image.addEventListener('load', resolve, {once:true});
-                        image.addEventListener('error', resolve, {once:true});
-                    }));
-                return await Promise.race([
-                    Promise.all([document.fonts.ready, ...images]).then(() => true),
-                    new Promise(resolve => setTimeout(() => resolve(false), budget))
-                ]);
-            }""", remaining)
-            if not assets_ready:
-                # Abort stalled resources. Fonts can otherwise make screenshot() wait
-                # again even after our bounded asset deadline has expired.
-                await page.evaluate("window.stop()")
+            budget_ms = self.config.RENDER_ASSET_TIMEOUT_MS
+            if budget_ms <= 0:
+                layout = await page.evaluate(_STOP_AND_MEASURE_SCRIPT, True)
+            elif self.config.RENDER_JAVASCRIPT_ENABLED:
+                layout = await page.evaluate(_WAIT_AND_MEASURE_SCRIPT, budget_ms)
+            else:
+                # Chromium pauses DOM timers when java_script_enabled=False, so rely on
+                # Playwright's driver-side timeout for load, fonts, and images.
+                assets_ready = True
+                try:
+                    await page.wait_for_function(_ASSETS_READY_PREDICATE, timeout=budget_ms)
+                except PlaywrightTimeout:
+                    assets_ready = False
+                layout = await page.evaluate(_STOP_AND_MEASURE_SCRIPT, not assets_ready)
+            if not layout["ready"]:
                 logger.warning("Asset deadline reached; rendering available content")
-            size = await page.evaluate("""() => ({
-                width: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0),
-                height: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0)
-            })""")
+            size = {"width": layout["width"], "height": layout["height"]}
             factor = 1 if options.scale == "css" else self.SCALE_FACTOR_MAP[level]
             if options.full_page and not options.clip:
                 self._validate_dimensions(size["width"], size["height"], factor)

@@ -43,16 +43,27 @@ def test_actual_screenshot_scale_long_page_and_limit_recovery():
     asyncio.run(scenario())
 
 
-def test_stalled_image_and_polling_do_not_require_network_idle():
+@pytest.mark.parametrize("js_enabled", [True, False])
+def test_stalled_image_and_polling_do_not_require_network_idle(js_enabled):
     async def scenario():
         release = asyncio.Event()
         handlers = set()
+        requested = set()
         async def serve(reader, writer):
             task = asyncio.current_task()
             handlers.add(task)
             try:
                 request = await reader.readuntil(b"\r\n\r\n")
-                if b"/stall" in request:
+                if b"/stall-font" in request:
+                    requested.add("font")
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n"
+                        b"Content-Type: font/woff2\r\nContent-Length: 999999\r\n\r\n"
+                    )
+                    await writer.drain()
+                    await release.wait()
+                elif b"/stall" in request:
+                    requested.add("image")
                     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 999999\r\n\r\n")
                     await writer.drain()
                     await release.wait()
@@ -66,14 +77,17 @@ def test_stalled_image_and_polling_do_not_require_network_idle():
                 handlers.discard(task)
         server = await asyncio.start_server(serve, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
-        render = Text2ImgRender(Settings(_env_file=None, RENDER_ASSET_TIMEOUT_MS=250, RENDER_TIMEOUT=10))
+        render = Text2ImgRender(Settings(_env_file=None, RENDER_JAVASCRIPT_ENABLED=js_enabled,
+            RENDER_ASSET_TIMEOUT_MS=250, RENDER_TIMEOUT=10))
         try:
             await render.start()
-            html = f"""<h1>Visible despite slow external asset</h1><img src='http://127.0.0.1:{port}/stall'>
+            html = f"""<style>@font-face{{font-family:'Stall';src:url('http://127.0.0.1:{port}/stall-font') format('woff2')}} body{{font-family:'Stall'}}</style>
+                <h1>Visible despite slow external asset</h1><img src='http://127.0.0.1:{port}/stall'>
                 <script>setInterval(() => fetch('http://127.0.0.1:{port}/poll'), 30);</script>"""
             started = time.monotonic()
             image = await render.html2pic_bytes(html, ScreenshotOptions())
             assert png_size(image) == (800, 720)
+            assert {"image", "font"} <= requested
             assert time.monotonic() - started < 5
             assert render.browser is None or len(render.browser.contexts) == 0
         finally:

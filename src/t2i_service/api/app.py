@@ -1,6 +1,7 @@
 import asyncio
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 
 import fastapi
@@ -13,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .. import __version__
 from ..config import settings
 from ..core.concurrency import complete_before_cancel
-from ..core.util import generate_data_path, get_image_lifetime
+from ..core.util import generate_data_path, get_image_lifetime, utf8_byte_length
 from ..observability.metrics import (
     METRICS_ENABLED,
     RENDER_INPUT_BYTES,
@@ -36,6 +37,7 @@ async def lifespan(app: fastapi.FastAPI):
         with suppress(asyncio.CancelledError):
             await monitor
         await asyncio.gather(render.terminate(), cache.disconnect(), storage_service.close())
+        _shutdown_template_executor()
 
 
 app = fastapi.FastAPI(lifespan=lifespan, version=__version__)
@@ -191,10 +193,44 @@ async def text2img_image(image_path: str):
         )
 
 
+_TEMPLATE_OFFLOAD_CHARS = 65536
+_template_executor: ThreadPoolExecutor | None = None
+
+
+def _get_template_executor() -> ThreadPoolExecutor:
+    global _template_executor
+    if _template_executor is None:
+        _template_executor = ThreadPoolExecutor(
+            max_workers=max(2, settings.RENDER_CONCURRENCY),
+            thread_name_prefix="t2i-tmpl",
+        )
+    return _template_executor
+
+
+def _shutdown_template_executor() -> None:
+    global _template_executor
+    executor, _template_executor = _template_executor, None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
 def _observe_input(source: str, text: str) -> None:
     if METRICS_ENABLED:
         with suppress(Exception):
-            RENDER_INPUT_BYTES.labels(source=source).observe(len(text.encode("utf-8")))
+            RENDER_INPUT_BYTES.labels(source=source).observe(utf8_byte_length(text))
+
+
+async def _render_template(template: str, data: dict) -> str:
+    if len(template) >= _TEMPLATE_OFFLOAD_CHARS:
+        loop = asyncio.get_running_loop()
+
+        async def _run():
+            return await loop.run_in_executor(
+                _get_template_executor(), render.render_template, template, data
+            )
+
+        return await complete_before_cancel(_run())
+    return render.render_template(template, data)
 
 
 @app.post("/text2img/generate")
@@ -212,7 +248,7 @@ async def text2img(request: GenerateRequest):
         elif request.tmpl:
             _observe_input("template", request.tmpl)
             try:
-                html_str = render.render_template(
+                html_str = await _render_template(
                     request.tmpl, request.tmpldata or {}
                 )
             except SecurityError as e:
@@ -229,7 +265,7 @@ async def text2img(request: GenerateRequest):
                     return JSONResponse(status_code=400, content={"code": 1, "message": "invalid template name", "data": {}})
                 tmpl = template_path.read_text(encoding="utf-8")
                 _observe_input("template_name", tmpl)
-                html_str = render.render_template(tmpl, request.tmpldata or {})
+                html_str = await _render_template(tmpl, request.tmpldata or {})
             except SecurityError as e:
                 return JSONResponse(
                     status_code=400,

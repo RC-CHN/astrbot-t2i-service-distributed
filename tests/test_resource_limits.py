@@ -110,8 +110,9 @@ def fake_driver():
     page = MagicMock()
     page.set_content = AsyncMock()
     page.wait_for_load_state = AsyncMock()
+    page.wait_for_function = AsyncMock()
     page.evaluate = AsyncMock(side_effect=lambda script, *args:
-        {"width": 800, "height": 720} if "scrollWidth" in script else True)
+        {"ready": True, "width": 800, "height": 720} if "scrollWidth" in script else True)
     page.screenshot = AsyncMock(return_value=b"png")
     context = MagicMock()
     context.route = AsyncMock()
@@ -408,3 +409,135 @@ def test_metric_failures_cannot_leak_context_or_slot(monkeypatch):
         assert not render._slots.locked()
 
     asyncio.run(scenario())
+
+
+def test_template_cache_reuses_compiled_template_and_bounds_retained_memory(monkeypatch):
+    render = Text2ImgRender(config(RENDER_MAX_HTML_BYTES=4096))
+    tmpl = "<div>{{ x }}</div>" + ("a" * 20)
+    compiled = engine._JINJA_ENV.from_string(tmpl)
+    unit_cost = engine._template_retained_bytes(tmpl, compiled)
+    assert unit_cost > len(tmpl.encode("utf-8"))  # accounts for Python key + compiled code
+
+    monkeypatch.setattr(engine, "_TEMPLATE_CACHE", engine.OrderedDict())
+    monkeypatch.setattr(engine, "_TEMPLATE_CACHE_BYTES", 0)
+    monkeypatch.setattr(engine, "_TEMPLATE_CACHE_MAX_BYTES", int(unit_cost * 1.5))
+    monkeypatch.setattr(engine, "_TEMPLATE_CACHE_MAX_ITEM_BYTES", int(unit_cost * 1.2))
+
+    with patch.object(engine._JINJA_ENV, "from_string", wraps=engine._JINJA_ENV.from_string) as compile_fn:
+        assert render.render_template(tmpl, {"x": 1}).startswith("<div>1</div>")
+        assert render.render_template(tmpl, {"x": 2}).startswith("<div>2</div>")
+        assert compile_fn.call_count == 1
+
+        # Templates rejected for excessive rendered output must not remain cached.
+        rejected = "{% for i in range(600) %}overflow{% endfor %}"
+        with pytest.raises(RenderLimitError):
+            render.render_template(rejected, {})
+        assert rejected not in engine._TEMPLATE_CACHE
+
+        # A second template pushes retained bytes over budget and evicts the first.
+        tmpl2 = "<p>{{ x }}</p>" + ("b" * 20)
+        assert render.render_template(tmpl2, {"x": 3}).startswith("<p>3</p>")
+        assert engine._TEMPLATE_CACHE_BYTES <= int(unit_cost * 1.5)
+        assert tmpl not in engine._TEMPLATE_CACHE
+
+        # Templates whose retained size exceeds per-item cap bypass the cache.
+        oversized = "<span>{{ x }}</span>" + ("🌏" * 400)
+        assert render.render_template(oversized, {"x": 4}).startswith("<span>4</span>")
+        assert oversized not in engine._TEMPLATE_CACHE
+
+
+def test_large_template_offload_retains_admission_until_worker_finishes(monkeypatch):
+    import importlib
+    import threading
+
+    api_app = importlib.import_module("t2i_service.api.app")
+    from t2i_service.api.middleware import RequestBudgetMiddleware
+
+    monkeypatch.setattr(api_app, "_TEMPLATE_OFFLOAD_CHARS", 16)
+    entered, release = threading.Event(), threading.Event()
+    finished = threading.Event()
+
+    def slow_template(tmpl, data):
+        entered.set()
+        release.wait(2)
+        finished.set()
+        return "<p>ok</p>"
+
+    async def scenario():
+        middleware = RequestBudgetMiddleware(api_app.app, config(RENDER_CONCURRENCY=1, RENDER_QUEUE_SIZE=0))
+        with patch.object(api_app.render, "render_template", side_effect=slow_template):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=middleware), base_url="http://test"
+            ) as client:
+                first = asyncio.create_task(
+                    client.post("/text2img/generate", json={"tmpl": "x" * 32, "tmpldata": {}})
+                )
+                try:
+                    await asyncio.to_thread(entered.wait, 2)
+                    assert entered.is_set()
+                    assert middleware.active == 1
+                    first.cancel()
+                    await asyncio.sleep(0.05)
+                    # Admission must stay held while the background template thread is still running.
+                    assert not finished.is_set()
+                    assert middleware.active == 1
+                    assert (await client.post("/text2img/generate", json={"html": "hi"})).status_code == 429
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await first
+                    assert finished.is_set()
+                    assert middleware.active == 0
+                finally:
+                    release.set()
+                    await asyncio.gather(first, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_middleware_releases_buffered_body_from_closure_and_frame():
+    import inspect
+    from t2i_service.api.middleware import RequestBudgetMiddleware
+
+    delivered_chunks = []
+
+    async def inner(scope, receive, send):
+        first = await receive()
+        delivered_chunks.append(first["body"])
+        assert all(cell.cell_contents is not first["body"] for cell in (receive.__closure__ or ()))
+        # Neither the closure nor the suspended middleware frame should pin the payload.
+        frame = inspect.currentframe().f_back
+        while frame is not None:
+            if frame.f_code.co_name == "__call__" and isinstance(
+                frame.f_locals.get("self"), RequestBudgetMiddleware
+            ):
+                assert all(val is not first["body"] for val in frame.f_locals.values())
+                break
+            frame = frame.f_back
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+    middleware = RequestBudgetMiddleware(inner, config())
+    raw = b'{"html":"hello"}'
+
+    async def run_case(incoming_chunks):
+        delivered_chunks.clear()
+        it = iter(incoming_chunks)
+
+        async def receive():
+            try:
+                body, more = next(it)
+                return {"type": "http.request", "body": body, "more_body": more}
+            except StopIteration:
+                return {"type": "http.disconnect"}
+
+        async def send(message):
+            pass
+
+        scope = {"type": "http", "method": "POST", "path": "/text2img/generate"}
+        await middleware(scope, receive, send)
+        return delivered_chunks[0]
+
+    single = asyncio.run(run_case([(raw, False)]))
+    assert single is raw  # single-chunk zero-copy fast path
+    multi = asyncio.run(run_case([(b'{"html":', True), (b'"hello"}', False)]))
+    assert multi == raw

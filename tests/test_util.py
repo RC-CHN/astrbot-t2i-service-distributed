@@ -155,3 +155,18 @@ class TestCleanupExpiredFiles:
         count = cleanup_expired_files(str(data_dir), lifetime_seconds=1)
         assert count == 0  # Directories are not counted
         assert subdir.exists()  # Directory is not deleted
+
+
+def test_utf8_byte_length_matches_encode_for_ascii_and_large_multibyte():
+    from t2i_service.core.util import utf8_byte_length
+
+    class NoEncodeAscii(str):
+        def encode(self, *args, **kwargs):
+            raise AssertionError("ASCII strings should not allocate via encode()")
+
+    assert utf8_byte_length(NoEncodeAscii("hello world" * 100)) == 1100
+    small = "你好🌏"
+    assert utf8_byte_length(small) == len(small.encode("utf-8"))
+    large = ("你好🌏abc" * 20000)
+    assert len(large) > 65536
+    assert utf8_byte_length(large) == len(large.encode("utf-8"))

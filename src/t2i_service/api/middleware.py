@@ -172,49 +172,73 @@ class RequestBudgetMiddleware:
             )
         self.active += 1
         try:
-            body = bytearray()
-            try:
-                async with asyncio.timeout(10):
-                    while True:
-                        message = await receive()
-                        if message["type"] == "http.disconnect":
-                            return
-                        chunk = message.get("body", b"")
-                        if len(body) + len(chunk) > self.config.RENDER_MAX_REQUEST_BYTES:
-                            return await self._error(
-                                scope,
-                                receive,
-                                send,
-                                413,
-                                "request body exceeds configured byte limit",
-                                budget="request_bytes",
-                                actual=len(body) + len(chunk),
-                                limit=self.config.RENDER_MAX_REQUEST_BYTES,
-                            )
-                        body.extend(chunk)
-                        if not message.get("more_body", False):
-                            break
-            except TimeoutError:
-                return await self._error(
-                    scope,
-                    receive,
-                    send,
-                    408,
-                    "request body read timed out",
-                    budget="request_timeout",
-                )
+            outcome = await self._read_body(receive)
+            if outcome is None:
+                return
+            if isinstance(outcome, tuple):
+                status, message, details = outcome
+                return await self._error(scope, receive, send, status, message, **details)
+            payload = outcome
+            outcome = None
             delivered = False
 
             async def buffered_receive():
-                nonlocal delivered
+                nonlocal delivered, payload
                 if not delivered:
                     delivered = True
-                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+                    # Release our reference immediately so large request bodies can be
+                    # reclaimed before Chromium capture and persistence finish.
+                    data, payload = payload, b""
+                    return {"type": "http.request", "body": data, "more_body": False}
                 return await receive()
 
             await self.app(scope, buffered_receive, send)
         finally:
             self.active -= 1
+
+    async def _read_body(self, receive):
+        """Read bounded request body in an isolated frame so chunk locals are freed early."""
+        first: bytes | None = None
+        buf: bytearray | None = None
+        total = 0
+        try:
+            async with asyncio.timeout(10):
+                while True:
+                    message = await receive()
+                    if message["type"] == "http.disconnect":
+                        return None
+                    chunk = message.get("body", b"")
+                    if chunk:
+                        total += len(chunk)
+                        if total > self.config.RENDER_MAX_REQUEST_BYTES:
+                            return (
+                                413,
+                                "request body exceeds configured byte limit",
+                                {
+                                    "budget": "request_bytes",
+                                    "actual": total,
+                                    "limit": self.config.RENDER_MAX_REQUEST_BYTES,
+                                },
+                            )
+                        if buf is not None:
+                            buf.extend(chunk)
+                        elif first is None:
+                            first = chunk
+                        else:
+                            buf = bytearray(first)
+                            first = None
+                            buf.extend(chunk)
+                    if not message.get("more_body", False):
+                        break
+        except TimeoutError:
+            return (
+                408,
+                "request body read timed out",
+                {"budget": "request_timeout"},
+            )
+        if buf is not None:
+            return bytes(buf)
+        return first or b""
 
     @staticmethod
     async def _error(scope, receive, send, status, message, **details):
