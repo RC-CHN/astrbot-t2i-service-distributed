@@ -3,14 +3,14 @@
 import os
 import asyncio
 import pytest
-from unittest.mock import MagicMock, patch, AsyncMock
+from unittest.mock import patch
 
 
 class TestScreenshotOptions:
     """Tests for the ScreenshotOptions Pydantic model."""
 
     def test_default_values(self):
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions()
         assert opts.timeout is None
@@ -26,7 +26,7 @@ class TestScreenshotOptions:
         assert opts.device_scale_factor_level is None
 
     def test_partial_override(self):
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions(type="jpeg", quality=80, full_page=False)
         assert opts.type == "jpeg"
@@ -36,7 +36,7 @@ class TestScreenshotOptions:
         assert opts.timeout is None
 
     def test_model_dump_exclude_none(self):
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions(type="png", full_page=True)
         dumped = opts.model_dump(exclude_none=True)
@@ -46,13 +46,13 @@ class TestScreenshotOptions:
         assert "quality" not in dumped  # None → excluded
 
     def test_clip_field(self):
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions(clip={"x": 0, "y": 0, "width": 100, "height": 200})
         assert opts.clip == {"x": 0, "y": 0, "width": 100, "height": 200}
 
     def test_device_scale_factor_level(self):
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         for level in ("normal", "high", "ultra"):
             opts = ScreenshotOptions(device_scale_factor_level=level)
@@ -64,13 +64,13 @@ class TestRenderResolveViewport:
 
     @pytest.fixture
     def render(self):
-        from src.render import Text2ImgRender
+        from t2i_service.render import Text2ImgRender
 
         return Text2ImgRender()
 
     def test_explicit_viewport_takes_priority(self, render, tmp_path):
         """When viewport_width is explicitly set, use it directly."""
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions(viewport_width=1024)
         html_file = tmp_path / "test.html"
@@ -82,7 +82,7 @@ class TestRenderResolveViewport:
 
     def test_auto_detect_from_meta_tag(self, render, tmp_path):
         """Should parse width from <meta name="viewport" content="width=XXX">."""
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions()
         html_file = tmp_path / "test.html"
@@ -96,7 +96,7 @@ class TestRenderResolveViewport:
 
     def test_auto_detect_with_extra_content(self, render, tmp_path):
         """Should parse width even with extra viewport content."""
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions()
         html_file = tmp_path / "test.html"
@@ -110,7 +110,7 @@ class TestRenderResolveViewport:
 
     def test_returns_none_when_no_meta_tag(self, render, tmp_path):
         """Should return None when no viewport meta tag is found."""
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions()
         html_file = tmp_path / "test.html"
@@ -122,7 +122,7 @@ class TestRenderResolveViewport:
 
     def test_explicit_width_supersedes_meta(self, render, tmp_path):
         """Explicit viewport_width should be used even when meta tag exists."""
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions(viewport_width=1200)
         html_file = tmp_path / "test.html"
@@ -136,7 +136,7 @@ class TestRenderResolveViewport:
 
     def test_malformed_html_no_crash(self, render, tmp_path):
         """Should not crash on malformed HTML."""
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions()
         html_file = tmp_path / "test.html"
@@ -148,7 +148,7 @@ class TestRenderResolveViewport:
 
     def test_file_not_found_no_crash(self, render):
         """Should not crash when file does not exist."""
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions()
         width, height = render._resolve_viewport_size("", opts)
@@ -157,7 +157,7 @@ class TestRenderResolveViewport:
 
     def test_auto_detect_height_from_meta(self, render, tmp_path):
         """Should parse height from meta viewport content."""
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions()
         html_file = tmp_path / "test.html"
@@ -171,7 +171,7 @@ class TestRenderResolveViewport:
 
     def test_auto_detect_both_dimensions(self, render, tmp_path):
         """Should parse both width and height from meta viewport."""
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions()
         html_file = tmp_path / "test.html"
@@ -185,7 +185,7 @@ class TestRenderResolveViewport:
 
     def test_explicit_both_skips_meta_parsing(self, render, tmp_path):
         """When both dimensions are explicit, skip meta parsing entirely."""
-        from src.render import ScreenshotOptions
+        from t2i_service.render import ScreenshotOptions
 
         opts = ScreenshotOptions(viewport_width=1920, viewport_height=1080)
         html_file = tmp_path / "test.html"
@@ -203,14 +203,14 @@ class TestRenderFromHtml:
 
     @pytest.fixture
     def render(self):
-        from src.render import Text2ImgRender
+        from t2i_service.render import Text2ImgRender
 
         return Text2ImgRender()
 
     def test_generates_html_file(self, render, tmp_path):
         """Should write HTML to a file and return its paths."""
         # Override generate_data_path to use our temp dir
-        with patch("src.render.generate_data_path") as mock_gen:
+        with patch("t2i_service.render.engine.generate_data_path") as mock_gen:
             rel = os.path.join(str(tmp_path), "data", "rendered_test.html")
             abs_path = os.path.abspath(rel)
             mock_gen.return_value = (rel, abs_path)
@@ -229,7 +229,7 @@ class TestRenderFromHtml:
 
     def test_overwrites_existing_file(self, render, tmp_path):
         """Should overwrite if file already exists."""
-        with patch("src.render.generate_data_path") as mock_gen:
+        with patch("t2i_service.render.engine.generate_data_path") as mock_gen:
             rel = os.path.join(str(tmp_path), "data", "rendered_test.html")
             abs_path = os.path.abspath(rel)
             mock_gen.return_value = (rel, abs_path)
@@ -251,13 +251,13 @@ class TestRenderFromJinjaTemplate:
 
     @pytest.fixture
     def render(self):
-        from src.render import Text2ImgRender
+        from t2i_service.render import Text2ImgRender
 
         return Text2ImgRender()
 
     def test_renders_template_with_data(self, render, sample_template, tmp_path):
         """Should render Jinja2 template with provided data."""
-        with patch("src.render.generate_data_path") as mock_gen:
+        with patch("t2i_service.render.engine.generate_data_path") as mock_gen:
             rel = os.path.join(str(tmp_path), "data", "rendered_test.html")
             abs_path = os.path.abspath(rel)
             mock_gen.return_value = (rel, abs_path)
@@ -279,7 +279,7 @@ class TestRenderFromJinjaTemplate:
 
     def test_handles_missing_data_keys(self, render, tmp_path):
         """Template rendering with missing keys should raise."""
-        with patch("src.render.generate_data_path") as mock_gen:
+        with patch("t2i_service.render.engine.generate_data_path") as mock_gen:
             rel = os.path.join(str(tmp_path), "data", "rendered_test.html")
             mock_gen.return_value = (rel, os.path.abspath(rel))
 
@@ -292,7 +292,7 @@ class TestRenderScaleFactorMap:
     """Tests for the scale factor mapping."""
 
     def test_scale_factor_mapping(self):
-        from src.render import Text2ImgRender
+        from t2i_service.render import Text2ImgRender
 
         assert Text2ImgRender.SCALE_FACTOR_MAP["normal"] == 1.0
         assert Text2ImgRender.SCALE_FACTOR_MAP["high"] == 1.3

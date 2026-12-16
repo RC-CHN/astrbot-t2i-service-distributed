@@ -1,12 +1,22 @@
 import asyncio
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from prometheus_client import CollectorRegistry, Counter, Gauge
 
-from src.config import Settings
-from src.render import (Text2ImgRender, ScreenshotOptions, RenderLimitError,
-                        RenderBusyError, RenderTimeoutError)
+from t2i_service.api.app import cache, text2img_image
+from t2i_service.api.middleware import RequestBudgetMiddleware
+from t2i_service.config import Settings
+from t2i_service.render import (
+    RenderBusyError,
+    RenderLimitError,
+    RenderTimeoutError,
+    ScreenshotOptions,
+    Text2ImgRender,
+    engine,
+)
 
 
 def config(**kwargs):
@@ -123,7 +133,7 @@ def test_concurrent_first_renders_launch_one_browser_and_close_all_contexts():
     async def scenario():
         starter, driver, browser, context, page = fake_driver()
         render = Text2ImgRender(config())
-        with patch("src.render.async_playwright", return_value=starter):
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
             result = await asyncio.gather(*(render.html2pic_bytes("hi", ScreenshotOptions()) for _ in range(4)))
         assert result == [b"png"] * 4
         driver.chromium.launch.assert_awaited_once()
@@ -140,7 +150,7 @@ def test_context_cleanup_covers_setup_and_capture_errors(failure_stage):
         target = context if failure_stage == "new_page" else page
         getattr(target, failure_stage).side_effect = RuntimeError("injected failure")
         render = Text2ImgRender(config())
-        with patch("src.render.async_playwright", return_value=starter):
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
             with pytest.raises(RuntimeError):
                 await render.html2pic_bytes("hi", ScreenshotOptions())
         context.close.assert_awaited_once()
@@ -155,7 +165,7 @@ def test_total_deadline_cleans_context():
             await asyncio.sleep(100)
         page.screenshot.side_effect = stuck
         render = Text2ImgRender(config(RENDER_TIMEOUT=0.02))
-        with patch("src.render.async_playwright", return_value=starter):
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
             with pytest.raises(RenderTimeoutError):
                 await render.html2pic_bytes("hi", ScreenshotOptions())
         context.close.assert_awaited_once()
@@ -167,7 +177,7 @@ def test_browser_rotation_preserves_readiness_and_restarts():
     async def scenario():
         starter, driver, browser, context, page = fake_driver()
         render = Text2ImgRender(config(BROWSER_MAX_RENDERS=1))
-        with patch("src.render.async_playwright", return_value=starter):
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
             await render.html2pic_bytes("hi", ScreenshotOptions())
             assert render.browser is None
             assert render.healthy
@@ -178,7 +188,6 @@ def test_browser_rotation_preserves_readiness_and_restarts():
 
 
 def test_http_admission_precedes_body_parsing_and_bounds_memory():
-    from src.limits import RequestBudgetMiddleware
     async def scenario():
         entered, release = asyncio.Event(), asyncio.Event()
         async def downstream(scope, receive, send):
@@ -210,7 +219,7 @@ def test_deadline_during_cleanup_does_not_leak_active_slot():
             closed.set()
         context.close.side_effect = slow_close
         render = Text2ImgRender(config(RENDER_TIMEOUT=0.02))
-        with patch("src.render.async_playwright", return_value=starter):
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
             with pytest.raises(RenderTimeoutError):
                 await render.html2pic_bytes("hi", ScreenshotOptions())
         assert closed.is_set()
@@ -223,7 +232,7 @@ def test_failed_browser_close_stops_driver_before_recovery():
         starter, driver, browser, context, page = fake_driver()
         browser.close.side_effect = RuntimeError("browser stuck")
         render = Text2ImgRender(config(BROWSER_MAX_RENDERS=1))
-        with patch("src.render.async_playwright", return_value=starter):
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
             await render.html2pic_bytes("hi", ScreenshotOptions())
             assert render.playwright is None and render.browser is None
             driver.stop.assert_awaited_once()
@@ -233,7 +242,6 @@ def test_failed_browser_close_stops_driver_before_recovery():
 
 
 def test_download_budget_is_independent_from_render_and_health_requests():
-    from src.limits import RequestBudgetMiddleware
     from starlette.responses import Response
     async def scenario():
         entered, release = asyncio.Event(), asyncio.Event()
@@ -258,11 +266,7 @@ def test_download_budget_is_independent_from_render_and_health_requests():
     asyncio.run(scenario())
 
 
-def test_cancelled_download_keeps_admission_until_reader_closes():
-    import threading
-    import src.api as api
-    from src.limits import RequestBudgetMiddleware
-    from starlette.responses import Response
+def test_cancelled_download_keeps_admission_until_reader_closes(storage_metrics):
     release = threading.Event()
     async def scenario():
         entered = asyncio.Event()
@@ -272,11 +276,13 @@ def test_cancelled_download_keeps_admission_until_reader_closes():
             assert release.wait(5), "test did not release download thread"
             return b"image"
         async def downstream(scope, receive, send):
-            response = await api.text2img_image("one.png")
+            response = await text2img_image("one.png")
             await response(scope, receive, send)
         app = RequestBudgetMiddleware(downstream, config(IMAGE_DOWNLOAD_CONCURRENCY=1))
-        with patch.object(api.cache, "get", AsyncMock(return_value=None)), \
-             patch.object(api, "_download_image", side_effect=download):
+        with (
+            patch.object(cache, "get", AsyncMock(return_value=None)),
+            patch("t2i_service.api.app._download_image", side_effect=download),
+        ):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 first = asyncio.create_task(client.get("/text2img/data/one.png"))
                 try:
@@ -294,4 +300,111 @@ def test_cancelled_download_keeps_admission_until_reader_closes():
                 finally:
                     release.set()
                     await asyncio.gather(first, return_exceptions=True)
+    asyncio.run(scenario())
+    assert storage_metrics.get_sample_value(
+        "storage_total", {"operation": "get", "result": "cancelled"}
+    ) == 1
+
+
+def test_queue_cancellation_wins_when_slot_becomes_available():
+    async def scenario():
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=1))
+        render._capture = AsyncMock(return_value=b"png")
+        await render._slots.acquire()
+        task = asyncio.create_task(render.html2pic_bytes("hi", ScreenshotOptions()))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        # Wake the semaphore waiter and cancel the request in the same loop turn.
+        render._slots.release()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        render._capture.assert_not_awaited()
+        assert render._pending == 0
+        assert not render._slots.locked()
+
+    asyncio.run(scenario())
+
+
+def test_repeated_cancellation_during_close_retains_page_and_allows_rotation(monkeypatch):
+    registry = CollectorRegistry()
+    pages = Gauge("pages", "Open pages", registry=registry)
+    renders = Counter("renders", "Renders", ("result", "format", "scale"), registry=registry)
+    monkeypatch.setattr(engine, "RENDER_ACTIVE_PAGES", pages)
+    monkeypatch.setattr(engine, "RENDER_REQUESTS", renders)
+
+    async def scenario():
+        starter, _, browser, context, _ = fake_driver()
+        closing, release = asyncio.Event(), asyncio.Event()
+
+        async def close():
+            closing.set()
+            await release.wait()
+
+        context.close.side_effect = close
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=1, BROWSER_MAX_RENDERS=1))
+        with patch.object(engine, "async_playwright", return_value=starter):
+            task = asyncio.create_task(render.html2pic_bytes("hi", ScreenshotOptions()))
+            try:
+                await asyncio.wait_for(closing.wait(), 2)
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                assert registry.get_sample_value("pages") == 1
+                assert render._slots.locked() and render._active == 1
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert registry.get_sample_value("pages") == 0
+            assert registry.get_sample_value(
+                "renders_total", {"result": "cancelled", "format": "png", "scale": "normal"}
+            ) == 1
+            assert render._active == render._pending == 0
+            assert not render._slots.locked()
+            browser.close.assert_awaited_once()
+            assert await render.html2pic_bytes("again", ScreenshotOptions()) == b"png"
+
+    asyncio.run(scenario())
+
+
+def test_browser_disconnect_only_updates_current_browser(monkeypatch):
+    registry = CollectorRegistry()
+    monkeypatch.setattr(engine, "BROWSER_CONNECTED", Gauge("connected", "Browser", registry=registry))
+
+    async def scenario():
+        starter, driver, original, _, _ = fake_driver()
+        replacement = MagicMock()
+        driver.chromium.launch.side_effect = [original, replacement]
+        render = Text2ImgRender(config())
+        with patch.object(engine, "async_playwright", return_value=starter):
+            await render.start()
+            event, disconnect = original.on.call_args.args
+            assert event == "disconnected"
+            assert registry.get_sample_value("connected") == 1
+            original.is_connected.return_value = False
+            disconnect(original)
+            assert registry.get_sample_value("connected") == 0
+            await render.start()
+            disconnect(original)
+            assert registry.get_sample_value("connected") == 1
+
+    asyncio.run(scenario())
+
+
+def test_metric_failures_cannot_leak_context_or_slot(monkeypatch):
+    async def scenario():
+        starter, _, browser, context, _ = fake_driver()
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=1, BROWSER_MAX_RENDERS=1))
+        for name in ("RENDER_ACTIVE_PAGES", "RENDER_IN_PROGRESS", "RENDER_QUEUE_WAITING"):
+            gauge = MagicMock()
+            gauge.dec.side_effect = RuntimeError("metric unavailable")
+            monkeypatch.setattr(engine, name, gauge)
+        with patch.object(engine, "async_playwright", return_value=starter):
+            assert await render.html2pic_bytes("hi", ScreenshotOptions()) == b"png"
+        context.close.assert_awaited_once()
+        browser.close.assert_awaited_once()
+        assert render._active == render._pending == 0
+        assert not render._slots.locked()
+
     asyncio.run(scenario())

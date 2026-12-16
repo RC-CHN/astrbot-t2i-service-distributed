@@ -13,6 +13,8 @@ services:
       - S3_SECRET_ACCESS_KEY=minioadmin
       - S3_BUCKET_NAME=text2img
       - REDIS_URL=redis://redis:6379/0
+      - METRICS_ENABLED=${METRICS_ENABLED:-false}
+      - METRICS_TOKEN=${METRICS_TOKEN:-}
     depends_on:
       - minio
       - redis

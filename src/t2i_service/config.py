@@ -5,7 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """Environment-configurable per-worker resource budgets."""
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     S3_ENDPOINT_URL: str | None = "http://minio:9000"
     S3_ACCESS_KEY_ID: str = "minioadmin"
@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     RENDER_JAVASCRIPT_ENABLED: bool = True
     BROWSER_MAX_RENDERS: int = Field(default=100, ge=1)
     BROWSER_MAX_AGE: float = Field(default=600, gt=0)
+
+    METRICS_ENABLED: bool = False
+    METRICS_TOKEN: str = ""
 
 
 settings = Settings()

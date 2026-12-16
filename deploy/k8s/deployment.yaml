@@ -1,4 +1,4 @@
-# k8s-deployment.yaml
+# deploy/k8s/deployment.yaml
 
 # 0. Namespace for all our resources
 apiVersion: v1

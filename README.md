@@ -65,6 +65,7 @@ A simple web service that converts HTML/templates to images, with image lifecycl
 | 变量名 | 描述 | 默认值 |
 |---|---|---|
 | `PORT` | 服务端口 | `8999` |
+| `METRICS_ENABLED` / `METRICS_TOKEN` | 开启 Prometheus 指标并设置 Bearer 令牌，详见[监控指南](docs/monitoring.md) | `false` / `""` |
 
 - `PORT`: Service port, default is 8999
 - `IMAGE_LIFETIME_HOURS`: Image lifetime in hours, default is 24 hours. Images older than this will be automatically cleaned up

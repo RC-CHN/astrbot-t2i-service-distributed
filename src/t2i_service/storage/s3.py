@@ -7,8 +7,9 @@ import boto3
 from botocore.client import Config
 from botocore.exceptions import ClientError
 
-from .config import settings
-from .concurrency import complete_before_cancel
+from ..config import settings
+from ..core.concurrency import complete_before_cancel
+from ..observability.metrics import record_storage_operation
 
 logger = logging.getLogger(__name__)
 
@@ -84,21 +85,32 @@ class StorageService:
     async def _upload(self, operation, *args, **kwargs):
         # Requests retain admission until upload completes; there is no unbounded
         # population of background tasks retaining image bytes behind this semaphore.
-        async with self._uploads:
-            if not await self.ensure_ready():
-                return False
-
-            async def transfer():
-                try:
-                    await asyncio.to_thread(operation, *args, **kwargs)
-                    return True
-                except Exception as exc:
-                    self.ready = False
-                    self._next_check = time.monotonic() + settings.S3_RETRY_INTERVAL
-                    logger.warning("S3 upload failed; bucket check will retry: %s", exc)
+        started = time.perf_counter()
+        result = "error"
+        try:
+            async with self._uploads:
+                if not await self.ensure_ready():
+                    result = "unavailable"
                     return False
 
-            return await complete_before_cancel(transfer())
+                async def transfer():
+                    try:
+                        await asyncio.to_thread(operation, *args, **kwargs)
+                        return True
+                    except Exception as exc:
+                        self.ready = False
+                        self._next_check = time.monotonic() + settings.S3_RETRY_INTERVAL
+                        logger.warning("S3 upload failed; bucket check will retry: %s", exc)
+                        return False
+
+                ok = await complete_before_cancel(transfer())
+                result = "success" if ok else "error"
+                return ok
+        except asyncio.CancelledError:
+            result = "cancelled"
+            raise
+        finally:
+            record_storage_operation("put", result, time.perf_counter() - started)
 
     async def aio_upload(self, file_path: str, object_name: str, content_type: str = "image/png") -> bool:
         return await self._upload(self.upload, file_path, object_name, content_type)

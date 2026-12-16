@@ -1,10 +1,18 @@
 """Fail-open Redis cache with bounded operations and serialized reconnects."""
 import asyncio
 import time
+from contextlib import suppress
 
 import redis.asyncio as aioredis
 from loguru import logger
-from .config import settings
+
+from ..config import settings
+from ..observability.metrics import CACHE_OPERATIONS
+
+
+def _record(operation: str, result: str) -> None:
+    with suppress(Exception):
+        CACHE_OPERATIONS.labels(operation=operation, result=result).inc()
 
 
 class RedisImageCache:
@@ -41,9 +49,12 @@ class RedisImageCache:
             await client.aclose()
 
     async def _operation(self, operation, *args, **kwargs):
+        metric_op = {"getrange": "get", "set": "set"}.get(operation)
         await self.connect()
         client = self._redis
         if client is None:
+            if metric_op:
+                _record(metric_op, "unavailable")
             return None
         try:
             return await getattr(client, operation)(*args, **kwargs)
@@ -52,6 +63,8 @@ class RedisImageCache:
                 self._redis = None
                 self._next_retry = time.monotonic() + 5
                 await client.aclose()
+            if metric_op:
+                _record(metric_op, "error")
             logger.warning("Redis {} failed: {}", operation, exc)
             return None
 
@@ -66,7 +79,17 @@ class RedisImageCache:
         # Bound the Redis response itself, including historical oversized images.
         # GETRANGE's inclusive end gives one extra byte for the API's 413 check.
         data = await self._operation("getrange", key, 0, settings.RENDER_MAX_IMAGE_BYTES)
-        return data or None
+        if data is None:
+            return None
+        if not data:
+            _record("get", "miss")
+            return None
+        _record("get", "hit")
+        return data
 
     async def set(self, key, data, ttl=None):
-        return bool(await self._operation("set", key, data, ex=ttl))
+        result = await self._operation("set", key, data, ex=ttl)
+        if result is None:
+            return False
+        _record("set", "success")
+        return bool(result)

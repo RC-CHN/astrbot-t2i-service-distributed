@@ -63,6 +63,8 @@ multidict==6.7.0
     #   yarl
 playwright==1.54.0
     # via astrbot-t2i-service
+prometheus-client==0.27.0
+    # via astrbot-t2i-service
 propcache==0.4.1
     # via
     #   aiohttp

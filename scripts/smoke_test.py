@@ -14,7 +14,7 @@ except ImportError as e:
     missing_module = str(e).split("'")[-2]
     print(f"错误：缺少必要的网络请求库 '{missing_module}'。")
     print("请运行以下命令来安装它:")
-    print(f"pip install aiohttp certifi")
+    print("pip install aiohttp certifi")
     sys.exit(1)
 
 # --- 核心逻辑 (模拟 AstrBot 框架的默认异步行为) ---
@@ -59,7 +59,7 @@ async def download_image_from_response(response: aiohttp.ClientResponse) -> str:
 
     content_type = response.headers.get("Content-Type", "image/png")
     extension = content_type.split("/")[-1] or "png"
-    
+
     temp_dir = tempfile.gettempdir()
     file_path = os.path.join(temp_dir, f"t2i-async-test-{uuid.uuid4()}.{extension}")
 
@@ -69,7 +69,7 @@ async def download_image_from_response(response: aiohttp.ClientResponse) -> str:
             if not chunk:
                 break
             f.write(chunk)
-    
+
     return file_path
 
 
@@ -120,12 +120,12 @@ class AsyncEndpointTester:
                         except Exception:
                             error_message = await resp.text()
                         raise Exception(f"获取任务ID失败，HTTP {resp.status}, 响应: {error_message}")
-                    
+
                     result_json = await resp.json()
                     task_id = result_json.get("data", {}).get("id")
                     if not task_id:
                         raise Exception(f"响应中未找到任务 ID (data.id)。收到的 JSON: {result_json}")
-                
+
                 print(f"[*] 成功获取任务 ID: {task_id}")
 
                 # --- 步骤 2: 使用任务 ID 发送 GET 请求下载图片 ---
@@ -163,7 +163,7 @@ async def main():
 
     try:
         image_path = await tester.render(text=args.text)
-        
+
         print("\n" + "="*30)
         print("✅ 异步模式测试成功！")
         print(f"图片已成功下载并保存到: {image_path}")
@@ -190,5 +190,5 @@ if __name__ == "__main__":
     print("2. 发送 GET 请求下载图片。")
     print(f"用法: python {os.path.basename(__file__)} --endpoint <您的服务URL>")
     print("-"*50)
-    
+
     asyncio.run(main())

@@ -1,9 +1,8 @@
 """Tests for the FastAPI endpoints."""
 
-import os
 import io
 import pytest
-from unittest.mock import patch, MagicMock, AsyncMock
+from unittest.mock import patch, AsyncMock
 
 
 class TestGetImage:
@@ -63,7 +62,7 @@ class TestGetImage:
 
     @pytest.mark.parametrize("backend", ["redis", "s3"])
     def test_rejects_oversized_stored_images(self, client, mock_storage, mock_cache, backend):
-        from src.api import settings
+        from t2i_service.config import settings
         stream = io.BytesIO(b"123456789")
         if backend == "redis":
             mock_cache.get.return_value = b"123456789"
@@ -76,7 +75,7 @@ class TestGetImage:
             assert stream.closed
 
     def test_returns_exactly_budget_sized_cached_image(self, client, mock_cache):
-        from src.api import settings
+        from t2i_service.config import settings
         mock_cache.get.return_value = b"12345678"
         with patch.object(settings, "RENDER_MAX_IMAGE_BYTES", 8):
             response = client.get("/text2img/data/rendered/image.png")
@@ -165,8 +164,8 @@ class TestPostGenerate:
     ("RenderLimitError", 413), ("RenderBusyError", 429), ("RenderTimeoutError", 504),
 ])
 def test_expected_render_failures_have_actionable_status(client, mock_render, error, status):
-    import src.render
-    mock_render.html2pic_bytes.side_effect = getattr(src.render, error)("budget exceeded")
+    import t2i_service.render
+    mock_render.html2pic_bytes.side_effect = getattr(t2i_service.render, error)("budget exceeded")
     response = client.post("/text2img/generate", json={"html": "hi", "json": True})
     assert response.status_code == status
     assert response.json()["code"] == 1
@@ -174,10 +173,10 @@ def test_expected_render_failures_have_actionable_status(client, mock_render, er
 
 def test_rejection_log_reports_safe_budget_without_html(client, mock_render):
     import json
-    from src.render import RenderLimitError
+    from t2i_service.render import RenderLimitError
     mock_render.html2pic_bytes.side_effect = RenderLimitError("HTML exceeds configured byte limit",
         budget="html_bytes", actual=100, limit=50)
-    with patch("src.limits.logger.warning") as log:
+    with patch("t2i_service.api.middleware.logger.warning") as log:
         assert client.post("/text2img/generate", json={"html": "private-template-text"}).status_code == 413
     record = json.loads(log.call_args.args[0])
     assert record["budget"] == "html_bytes"
@@ -219,14 +218,14 @@ def test_generate_accepts_as_json_field_name(client):
 
 def test_dependency_monitor_recovers_renderer_without_incoming_requests(mock_render, mock_storage, mock_cache):
     import asyncio
-    from src.api import _monitor_dependencies
+    from t2i_service.api.app import _monitor_dependencies
     mock_render.start = AsyncMock(side_effect=[RuntimeError("driver unavailable"), None])
     mock_storage.ensure_ready = AsyncMock(return_value=True)
     mock_cache.check = AsyncMock(return_value=True)
     async def scenario():
-        with patch("src.api.render", mock_render), patch("src.api.storage_service", mock_storage), \
-             patch("src.api.cache", mock_cache), \
-             patch("src.api.asyncio.sleep", AsyncMock(side_effect=[None, None, asyncio.CancelledError])):
+        with patch("t2i_service.api.app.render", mock_render), patch("t2i_service.api.app.storage_service", mock_storage), \
+             patch("t2i_service.api.app.cache", mock_cache), \
+             patch("t2i_service.api.app.asyncio.sleep", AsyncMock(side_effect=[None, None, asyncio.CancelledError])):
             with pytest.raises(asyncio.CancelledError):
                 await _monitor_dependencies()
         assert mock_render.start.await_count == 2

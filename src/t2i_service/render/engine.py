@@ -2,18 +2,32 @@ import asyncio
 import math
 import re
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
-from typing_extensions import TypedDict
 
 from jinja2.sandbox import SandboxedEnvironment
 from loguru import logger
+from playwright.async_api import Browser, Playwright, async_playwright
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 from pydantic import BaseModel, Field
-from playwright.async_api import async_playwright, Browser, Playwright, TimeoutError as PlaywrightTimeout
+from typing_extensions import TypedDict
 
-from .config import settings
-from .util import generate_data_path
+from ..config import settings
+from ..core.concurrency import complete_before_cancel
+from ..core.util import generate_data_path
+from ..observability.metrics import (
+    BROWSER_CONNECTED,
+    BROWSER_ROTATIONS,
+    BROWSER_STARTS,
+    RENDER_ACTIVE_PAGES,
+    RENDER_DURATION,
+    RENDER_IN_PROGRESS,
+    RENDER_OUTPUT_BYTES,
+    RENDER_QUEUE_WAITING,
+    RENDER_REQUESTS,
+    RENDER_VIEWPORT_PIXELS,
+)
 
 
 class RenderError(Exception):
@@ -109,6 +123,7 @@ class Text2ImgRender:
         self._started = 0.0
         self._stopping = False
         self._recycle_pending = False
+        self._recycle_reason: str | None = None
 
     @property
     def healthy(self):
@@ -120,20 +135,35 @@ class Text2ImgRender:
     async def _admit(self):
         # No await between check and increment: admission is atomic on the event loop.
         if self._stopping or self._pending >= self.config.RENDER_CONCURRENCY + self.config.RENDER_QUEUE_SIZE:
-            raise RenderBusyError("renderer busy; retry later")
+            raise RenderBusyError("renderer busy; retry later", budget="render_queue")
         self._pending += 1
         acquired = False
         try:
+            with suppress(Exception):
+                RENDER_QUEUE_WAITING.inc()
             try:
-                await asyncio.wait_for(self._slots.acquire(), self.config.RENDER_QUEUE_TIMEOUT)
-                acquired = True
+                async with asyncio.timeout(self.config.RENDER_QUEUE_TIMEOUT):
+                    await self._slots.acquire()
+                    acquired = True
             except TimeoutError as exc:
-                raise RenderBusyError("render queue wait exceeded") from exc
+                raise RenderBusyError("render queue wait exceeded", budget="render_queue_timeout") from exc
+            finally:
+                with suppress(Exception):
+                    RENDER_QUEUE_WAITING.dec()
+            with suppress(Exception):
+                RENDER_IN_PROGRESS.inc()
             yield
         finally:
+            self._pending -= 1
             if acquired:
                 self._slots.release()
-            self._pending -= 1
+                with suppress(Exception):
+                    RENDER_IN_PROGRESS.dec()
+
+    def _browser_disconnected(self, browser: Browser) -> None:
+        if self.browser is browser:
+            with suppress(Exception):
+                BROWSER_CONNECTED.set(0)
 
     async def _close_browser_locked(self):
         browser, self.browser = self.browser, None
@@ -143,8 +173,12 @@ class Text2ImgRender:
             except Exception as exc:
                 logger.warning("Browser close failed; stopping driver: {}", exc)
                 await self._stop_driver_locked()
+            finally:
+                with suppress(Exception):
+                    BROWSER_CONNECTED.set(0)
         self._renders = 0
         self._recycle_pending = False
+        self._recycle_reason = None
 
     async def _stop_driver_locked(self):
         driver, self.playwright = self.playwright, None
@@ -156,8 +190,11 @@ class Text2ImgRender:
 
     async def _ensure_browser_locked(self):
         if self._stopping:
-            raise RenderBusyError("renderer shutting down")
+            raise RenderBusyError("renderer shutting down", budget="render_shutdown")
         if self.browser is None or not self.browser.is_connected():
+            if self.browser is not None:
+                with suppress(Exception):
+                    BROWSER_ROTATIONS.labels(reason="disconnected").inc()
             await self._close_browser_locked()
             if self.playwright is None:
                 self.playwright = await async_playwright().start()
@@ -166,7 +203,11 @@ class Text2ImgRender:
             except BaseException:
                 await self._stop_driver_locked()
                 raise
+            self.browser.on("disconnected", self._browser_disconnected)
             self._started = time.monotonic()
+            with suppress(Exception):
+                BROWSER_STARTS.inc()
+                BROWSER_CONNECTED.set(1)
 
     async def start(self):
         async with self._lock:
@@ -289,12 +330,13 @@ class Text2ImgRender:
         width, height, level = viewport
         context = None
         registered = False
+        page_open = False
         try:
             # All lifecycle mutations are serialized. A fresh context per render isolates
             # cookies/storage and releases page, worker and decoded resource memory.
             async with self._lock:
                 if self._recycle_pending:
-                    raise RenderBusyError("browser recycling; retry shortly")
+                    raise RenderBusyError("browser recycling; retry shortly", budget="browser_recycling")
                 await self._ensure_browser_locked()
                 self._active += 1
                 registered = True
@@ -320,6 +362,9 @@ class Text2ImgRender:
                     await route.continue_()
             await context.route("**/*", route_resource)
             page = await context.new_page()
+            page_open = True
+            with suppress(Exception):
+                RENDER_ACTIVE_PAGES.inc()
             # DOM readiness is independent of analytics/polling connections. Wait for
             # useful assets for a bounded time instead of requiring network silence.
             await page.set_content(html, wait_until="domcontentloaded", timeout=self.config.RENDER_TIMEOUT * 1000)
@@ -363,46 +408,84 @@ class Text2ImgRender:
                     budget="image_bytes", actual=len(result), limit=self.config.RENDER_MAX_IMAGE_BYTES)
             return result
         finally:
-            # Shield cleanup from a deadline arriving *during* close(). Retain the
-            # render slot until cleanup completes, even when the caller cancels.
-            cleanup = asyncio.create_task(self._release_context(context, registered))
             try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                await cleanup
-                raise
+                await complete_before_cancel(self._release_context(context, registered))
+            finally:
+                if page_open:
+                    with suppress(Exception):
+                        RENDER_ACTIVE_PAGES.dec()
 
     async def _release_context(self, context, registered):
         if registered and context is None:
             # Context creation can fail after the browser allocated it.
             self._recycle_pending = True
+            self._recycle_reason = self._recycle_reason or "context_error"
         if context is not None:
             try:
                 await asyncio.wait_for(context.close(), 5)
             except Exception as exc:
                 self._recycle_pending = True
+                self._recycle_reason = self._recycle_reason or "context_error"
                 logger.warning("Context cleanup failed: {}", exc)
         if registered:
             async with self._lock:
                 self._active -= 1
                 self._renders += 1
-                expired = (self._renders >= self.config.BROWSER_MAX_RENDERS
-                           or time.monotonic() - self._started >= self.config.BROWSER_MAX_AGE)
-                self._recycle_pending = self._recycle_pending or expired
+                if self._renders >= self.config.BROWSER_MAX_RENDERS:
+                    self._recycle_pending = True
+                    self._recycle_reason = self._recycle_reason or "max_renders"
+                elif time.monotonic() - self._started >= self.config.BROWSER_MAX_AGE:
+                    self._recycle_pending = True
+                    self._recycle_reason = self._recycle_reason or "max_age"
                 # Once rotation is due, reject new acquisitions until active
                 # renders drain; no ongoing screenshot is killed by rotation.
                 if self._active == 0 and self._recycle_pending:
+                    reason = self._recycle_reason or "other"
                     await self._close_browser_locked()
+                    with suppress(Exception):
+                        BROWSER_ROTATIONS.labels(reason=reason).inc()
 
     async def html2pic_bytes(self, html_content: str, screenshot_options: ScreenshotOptions) -> bytes:
-        self._validate_html(html_content)
-        viewport = self._viewport(html_content, screenshot_options)
-        async with self._admit():
-            try:
-                async with asyncio.timeout(self.config.RENDER_TIMEOUT):
-                    return await self._capture(html_content, screenshot_options, viewport)
-            except (TimeoutError, PlaywrightTimeout) as exc:
-                raise RenderTimeoutError("render deadline exceeded") from exc
+        level = screenshot_options.device_scale_factor_level or "normal"
+        fmt = screenshot_options.type or "png"
+        started = time.perf_counter()
+        result = "error"
+        try:
+            self._validate_html(html_content)
+            viewport = self._viewport(html_content, screenshot_options)
+            scale_factor = self.SCALE_FACTOR_MAP[viewport[2]]
+            with suppress(Exception):
+                RENDER_VIEWPORT_PIXELS.labels(scale=viewport[2]).observe(
+                    viewport[0] * viewport[1] * scale_factor * scale_factor
+                )
+            async with self._admit():
+                try:
+                    async with asyncio.timeout(self.config.RENDER_TIMEOUT):
+                        image = await self._capture(html_content, screenshot_options, viewport)
+                except (TimeoutError, PlaywrightTimeout) as exc:
+                    raise RenderTimeoutError("render deadline exceeded", budget="render_timeout") from exc
+            with suppress(Exception):
+                RENDER_OUTPUT_BYTES.labels(format=fmt).observe(len(image))
+            result = "success"
+            return image
+        except asyncio.CancelledError:
+            result = "cancelled"
+            raise
+        except RenderLimitError:
+            result = "limit"
+            raise
+        except RenderBusyError:
+            result = "busy"
+            raise
+        except RenderTimeoutError:
+            result = "timeout"
+            raise
+        finally:
+            with suppress(Exception):
+                RENDER_REQUESTS.labels(result=result, format=fmt, scale=level).inc()
+                RENDER_DURATION.labels(result=result, scale=level).observe(
+                    time.perf_counter() - started
+                )
 
     async def html2pic_file(self, html_content: str, screenshot_options: ScreenshotOptions) -> str:
         image = await self.html2pic_bytes(html_content, screenshot_options)

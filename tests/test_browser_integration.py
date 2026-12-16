@@ -10,8 +10,9 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from src.config import Settings
-from src.render import Text2ImgRender, ScreenshotOptions, RenderLimitError, RenderBusyError
+from t2i_service.api import app
+from t2i_service.config import Settings
+from t2i_service.render import Text2ImgRender, ScreenshotOptions, RenderLimitError, RenderBusyError
 
 pytestmark = pytest.mark.skipif(os.getenv("RUN_BROWSER_TESTS") != "1", reason="real Chromium tests are opt-in")
 
@@ -115,7 +116,7 @@ def browser_executable_override(monkeypatch):
 
 
 def test_script_hang_times_out_and_next_request_recovers():
-    from src.render import RenderTimeoutError
+    from t2i_service.render import RenderTimeoutError
     async def scenario():
         render = Text2ImgRender(Settings(_env_file=None, RENDER_TIMEOUT=1))
         try:
@@ -131,7 +132,6 @@ def test_script_hang_times_out_and_next_request_recovers():
 
 
 def test_http_accepts_large_valid_embedded_data_uri():
-    import src.api as api
     def chunk(kind, content):
         return struct.pack(">I", len(content)) + kind + content + struct.pack(">I", zlib.crc32(kind + content))
     # A valid 1x1 PNG with a large ancillary text chunk reproduces legitimate
@@ -146,8 +146,11 @@ def test_http_accepts_large_valid_embedded_data_uri():
     async def scenario():
         render = Text2ImgRender(Settings(_env_file=None))
         try:
-            with patch.object(api, "render", render), patch.object(api, "_persist_image", AsyncMock(return_value=True)):
-                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
+            with (
+                patch("t2i_service.api.app.render", render),
+                patch("t2i_service.api.app._persist_image", AsyncMock(return_value=True)),
+            ):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                     response = await client.post("/text2img/generate", json={"html": html,
                         "options": {"viewport_width": 320, "viewport_height": 240}})
             assert response.status_code == 200, response.text[:200] if response.status_code != 200 else ""

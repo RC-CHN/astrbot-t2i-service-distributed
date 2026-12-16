@@ -4,6 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 WORKDIR /app
+ENV PYTHONPATH=/app/src
 
 COPY requirements.txt .
 # Optional build-only wheel cache; unset builds use the official PyPI index.
@@ -28,4 +29,4 @@ USER 10001:10001
 EXPOSE 8999
 ENTRYPOINT ["/usr/bin/tini", "--"]
 # One process per Pod: each worker has its own independent render budgets/browser.
-CMD ["uvicorn", "src.api:app", "--host", "0.0.0.0", "--port", "8999", "--workers", "1", "--timeout-keep-alive", "5", "--timeout-graceful-shutdown", "45"]
+CMD ["uvicorn", "t2i_service.api:app", "--host", "0.0.0.0", "--port", "8999", "--workers", "1", "--timeout-keep-alive", "5", "--timeout-graceful-shutdown", "45"]

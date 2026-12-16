@@ -35,6 +35,8 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: src
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -55,7 +57,7 @@ jobs:
           python - <<'PY'
           import os
           import tomllib
-          from src import __version__
+          from t2i_service import __version__
           with open('pyproject.toml', 'rb') as stream:
               version = tomllib.load(stream)['project']['version']
           assert version == __version__, 'Package and API versions differ'

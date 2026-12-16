@@ -10,11 +10,11 @@ class TestGenerateDataPath:
     """Tests for generate_data_path function."""
 
     def test_returns_relative_and_absolute_paths(self, tmp_path):
-        from src.util import generate_data_path
+        from t2i_service.core.util import generate_data_path
 
-        with patch("src.util.os.makedirs"):
-            with patch("src.util.time.time", return_value=1678886400):
-                with patch("src.util.uuid.uuid4") as mock_uuid:
+        with patch("t2i_service.core.util.os.makedirs"):
+            with patch("t2i_service.core.util.time.time", return_value=1678886400):
+                with patch("t2i_service.core.util.uuid.uuid4") as mock_uuid:
                     mock_uuid.return_value.hex = "abcdef1234567890"
                     rel, abs_path = generate_data_path(
                         suffix="html", namespace="rendered"
@@ -28,22 +28,22 @@ class TestGenerateDataPath:
         assert abs_path.endswith(rel.replace("data/", ""))
 
     def test_default_namespace(self):
-        from src.util import generate_data_path
+        from t2i_service.core.util import generate_data_path
 
-        with patch("src.util.os.makedirs"):
-            with patch("src.util.time.time", return_value=1000):
-                with patch("src.util.uuid.uuid4") as mock_uuid:
+        with patch("t2i_service.core.util.os.makedirs"):
+            with patch("t2i_service.core.util.time.time", return_value=1000):
+                with patch("t2i_service.core.util.uuid.uuid4") as mock_uuid:
                     mock_uuid.return_value.hex = "deadbeef00000000"
                     rel, _ = generate_data_path()
 
         assert "default_" in rel
 
     def test_jpeg_suffix(self):
-        from src.util import generate_data_path
+        from t2i_service.core.util import generate_data_path
 
-        with patch("src.util.os.makedirs"):
-            with patch("src.util.time.time", return_value=1000):
-                with patch("src.util.uuid.uuid4") as mock_uuid:
+        with patch("t2i_service.core.util.os.makedirs"):
+            with patch("t2i_service.core.util.time.time", return_value=1000):
+                with patch("t2i_service.core.util.uuid.uuid4") as mock_uuid:
                     mock_uuid.return_value.hex = "aabbccdd11223344"
                     rel, _ = generate_data_path(suffix="jpeg")
 
@@ -58,28 +58,28 @@ class TestGetImageLifetime:
         monkeypatch.delenv("IMAGE_LIFETIME_HOURS", raising=False)
 
     def test_default_24_hours(self):
-        from src.util import get_image_lifetime
+        from t2i_service.core.util import get_image_lifetime
 
         lifetime = get_image_lifetime()
         assert lifetime == 24 * 3600  # 86400 seconds
 
     def test_custom_hours(self, monkeypatch):
         monkeypatch.setenv("IMAGE_LIFETIME_HOURS", "48")
-        from src.util import get_image_lifetime
+        from t2i_service.core.util import get_image_lifetime
 
         lifetime = get_image_lifetime()
         assert lifetime == 48 * 3600
 
     def test_invalid_value_falls_back_to_default(self, monkeypatch):
         monkeypatch.setenv("IMAGE_LIFETIME_HOURS", "not-a-number")
-        from src.util import get_image_lifetime
+        from t2i_service.core.util import get_image_lifetime
 
         lifetime = get_image_lifetime()
         assert lifetime == 24 * 3600
 
     def test_zero_hours(self, monkeypatch):
         monkeypatch.setenv("IMAGE_LIFETIME_HOURS", "0")
-        from src.util import get_image_lifetime
+        from t2i_service.core.util import get_image_lifetime
 
         lifetime = get_image_lifetime()
         assert lifetime == 0
@@ -89,7 +89,7 @@ class TestCleanupExpiredFiles:
     """Tests for cleanup_expired_files function."""
 
     def test_no_files_to_clean(self, tmp_path):
-        from src.util import cleanup_expired_files
+        from t2i_service.core.util import cleanup_expired_files
 
         data_dir = tmp_path / "data"
         data_dir.mkdir()
@@ -97,7 +97,7 @@ class TestCleanupExpiredFiles:
         assert count == 0
 
     def test_cleans_only_expired_files(self, tmp_path):
-        from src.util import cleanup_expired_files
+        from t2i_service.core.util import cleanup_expired_files
 
         data_dir = tmp_path / "data"
         data_dir.mkdir()
@@ -118,13 +118,13 @@ class TestCleanupExpiredFiles:
         assert new_file.exists()
 
     def test_nonexistent_dir_returns_zero(self):
-        from src.util import cleanup_expired_files
+        from t2i_service.core.util import cleanup_expired_files
 
         count = cleanup_expired_files("/nonexistent/path")
         assert count == 0
 
     def test_respects_custom_lifetime(self, tmp_path):
-        from src.util import cleanup_expired_files
+        from t2i_service.core.util import cleanup_expired_files
 
         data_dir = tmp_path / "data"
         data_dir.mkdir()
@@ -145,7 +145,7 @@ class TestCleanupExpiredFiles:
         assert not file_30min_ago.exists()
 
     def test_skips_directories(self, tmp_path):
-        from src.util import cleanup_expired_files
+        from t2i_service.core.util import cleanup_expired_files
 
         data_dir = tmp_path / "data"
         data_dir.mkdir()

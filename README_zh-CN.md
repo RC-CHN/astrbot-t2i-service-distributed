@@ -76,6 +76,7 @@ html 转 img
 | `IMAGE_DOWNLOAD_CONCURRENCY` | `16` | 独立图片下载并发数，不占渲染队列；满后返回 429 |
 | `S3_CONNECT_TIMEOUT` / `S3_READ_TIMEOUT` | `2` / `5` | S3 单次连接/读取超时秒数 |
 | `S3_RETRY_INTERVAL` | `10` | 存储重新检查间隔秒数 |
+| `METRICS_ENABLED` / `METRICS_TOKEN` | `false` / `""` | 按需开启 Prometheus `GET /metrics` 指标与 Bearer 鉴权，详见[监控指南](docs/monitoring.md) |
 
 超出 HTML、视口或截图预算返回 **413**，过载返回 **429**，渲染超时返回 **504**。原有 `json: true`、二进制返回、模板和截图选项保持兼容；JSON 成功响应现在保证 S3 已接受图片，持久化不可用时返回 **503**，不会返回无法持久保存的图片 ID。直接二进制响应可在存储离线时继续提供图片。前端应对 429/503 按 `Retry-After` 退避，长截图可适当提高像素/边长预算并配套内存限制。
 

@@ -1,21 +1,27 @@
 import asyncio
-import os
+import secrets
+import time
 from contextlib import asynccontextmanager, suppress
 
 import fastapi
-from fastapi.responses import Response, JSONResponse
+from fastapi.responses import JSONResponse, Response
 from jinja2.exceptions import SecurityError
 from loguru import logger
-from pydantic import BaseModel, Field, ConfigDict
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from pydantic import BaseModel, ConfigDict, Field
 
-from . import __version__
-from .cache import RedisImageCache
-from .config import settings
-from .concurrency import complete_before_cancel
-from .render import ScreenshotOptions, Text2ImgRender, RenderError, RenderLimitError
-from .limits import RequestBudgetMiddleware, log_rejection
-from .storage import storage_service
-from .util import get_image_lifetime, generate_data_path
+from .. import __version__
+from ..config import settings
+from ..core.concurrency import complete_before_cancel
+from ..core.util import generate_data_path, get_image_lifetime
+from ..observability.metrics import (
+    METRICS_ENABLED,
+    RENDER_INPUT_BYTES,
+    record_storage_operation,
+)
+from ..render import RenderError, RenderLimitError, ScreenshotOptions, Text2ImgRender
+from ..storage import RedisImageCache, storage_service
+from .middleware import MetricsMiddleware, RequestBudgetMiddleware, log_rejection
 
 
 @asynccontextmanager
@@ -34,8 +40,10 @@ async def lifespan(app: fastapi.FastAPI):
 
 app = fastapi.FastAPI(lifespan=lifespan, version=__version__)
 app.add_middleware(RequestBudgetMiddleware)
+app.add_middleware(MetricsMiddleware)
 render = Text2ImgRender()
 cache = RedisImageCache()
+_scrape_lock = asyncio.Lock()
 
 
 class GenerateRequest(BaseModel):
@@ -101,6 +109,31 @@ async def readyz():
                  "redis": bool(cache.healthy)})
 
 
+@app.get("/metrics", include_in_schema=False)
+async def prometheus_metrics(request: fastapi.Request):
+    if not METRICS_ENABLED:
+        return Response(status_code=404)
+
+    if token := settings.METRICS_TOKEN:
+        scheme, _, credential = request.headers.get("Authorization", "").partition(" ")
+        if (
+            scheme.lower() != "bearer"
+            or not credential.isascii()
+            or not secrets.compare_digest(credential.encode("utf-8"), token.encode("utf-8"))
+        ):
+            return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
+
+    # An uncontended asyncio lock acquires without yielding. Never queue scrapes.
+    if _scrape_lock.locked():
+        return Response(status_code=429, headers={"Retry-After": "1"})
+    async with _scrape_lock:
+        content = await complete_before_cancel(asyncio.to_thread(generate_latest))
+    return Response(
+        content=content,
+        headers={"Content-Type": CONTENT_TYPE_LATEST},
+    )
+
+
 # ═══════════════════════════════════════════════════════════════════════
 #  Routes
 # ═══════════════════════════════════════════════════════════════════════
@@ -124,7 +157,19 @@ async def text2img_image(image_path: str):
             return Response(cached, media_type=media_type)
 
         # 2) S3 fallback
-        data = await complete_before_cancel(asyncio.to_thread(_download_image, object_key))
+        started = time.perf_counter()
+        s3_result = "error"
+        try:
+            data = await complete_before_cancel(asyncio.to_thread(_download_image, object_key))
+            s3_result = "not_found" if data is None else "success"
+        except asyncio.CancelledError:
+            s3_result = "cancelled"
+            raise
+        except RenderLimitError:
+            s3_result = "limit"
+            raise
+        finally:
+            record_storage_operation("get", s3_result, time.perf_counter() - started)
         if data is None:
             return JSONResponse(
                 status_code=404,
@@ -146,6 +191,12 @@ async def text2img_image(image_path: str):
         )
 
 
+def _observe_input(source: str, text: str) -> None:
+    if METRICS_ENABLED:
+        with suppress(Exception):
+            RENDER_INPUT_BYTES.labels(source=source).observe(len(text.encode("utf-8")))
+
+
 @app.post("/text2img/generate")
 async def text2img(request: GenerateRequest):
     """
@@ -156,8 +207,10 @@ async def text2img(request: GenerateRequest):
     try:
         # ── Resolve HTML content ──────────────────────────────────
         if request.html:
+            _observe_input("html", request.html)
             html_str = request.html
         elif request.tmpl:
+            _observe_input("template", request.tmpl)
             try:
                 html_str = render.render_template(
                     request.tmpl, request.tmpldata or {}
@@ -175,6 +228,7 @@ async def text2img(request: GenerateRequest):
                 if not template_path.is_relative_to(template_root):
                     return JSONResponse(status_code=400, content={"code": 1, "message": "invalid template name", "data": {}})
                 tmpl = template_path.read_text(encoding="utf-8")
+                _observe_input("template_name", tmpl)
                 html_str = render.render_template(tmpl, request.tmpldata or {})
             except SecurityError as e:
                 return JSONResponse(
@@ -236,9 +290,3 @@ async def text2img(request: GenerateRequest):
             status_code=500,
             content={"code": 1, "message": f"internal server error: {e}", "data": {}},
         )
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 8999)))

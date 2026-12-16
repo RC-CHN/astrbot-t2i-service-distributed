@@ -24,7 +24,7 @@ def _new_mock_client():
 def _make_service():
     """Create a StorageService with a fresh mock boto3 client."""
     _new_mock_client()
-    import src.storage as _storage
+    import t2i_service.storage as _storage
 
     return _storage.StorageService()
 
@@ -33,7 +33,7 @@ class TestStorageServiceInit:
     """Tests for StorageService initialization."""
 
     def test_init_creates_client_with_correct_config(self):
-        from src.config import settings
+        from t2i_service.config import settings
 
         _make_service()
         import boto3
@@ -58,7 +58,7 @@ class TestStorageServiceInit:
             {"Error": {"Code": "404", "Message": "Not Found"}}, "HeadBucket"
         )
 
-        import src.storage as _storage
+        import t2i_service.storage as _storage
 
         svc = _storage.StorageService()
         assert asyncio.run(svc.ensure_ready())
@@ -70,7 +70,7 @@ class TestStorageServiceInit:
             {"Error": {"Code": "403", "Message": "Forbidden"}}, "HeadBucket"
         )
 
-        import src.storage as _storage
+        import t2i_service.storage as _storage
 
         svc = _storage.StorageService()
         assert asyncio.run(svc.ensure_ready()) is False
@@ -154,7 +154,7 @@ def test_failed_upload_marks_storage_unavailable():
     asyncio.run(scenario())
 
 
-def test_cancelled_upload_retains_slot_until_physical_thread_finishes():
+def test_cancelled_upload_retains_slot_until_physical_thread_finishes(storage_metrics):
     svc = _make_service()
     svc.ready = True
     svc._uploads = asyncio.Semaphore(1)
@@ -193,6 +193,10 @@ def test_cancelled_upload_retains_slot_until_physical_thread_finishes():
             await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
 
     asyncio.run(scenario())
+    for result in ("cancelled", "success"):
+        assert storage_metrics.get_sample_value(
+            "storage_total", {"operation": "put", "result": result}
+        ) == 1
 
 
 def test_upload_failure_after_cancellation_still_marks_storage_unavailable():
@@ -224,3 +228,13 @@ def test_upload_failure_after_cancellation_still_marks_storage_unavailable():
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+def test_broken_storage_metrics_preserve_upload_outcome(monkeypatch):
+    from t2i_service.observability import metrics
+
+    svc = _make_service()
+    svc.ready = True
+    monkeypatch.setattr(metrics.IMAGE_STORAGE_OPERATIONS, "labels", MagicMock(side_effect=RuntimeError))
+    assert asyncio.run(svc.aio_put_bytes("image.png", b"image"))
+    svc.client.put_object.assert_called_once()
