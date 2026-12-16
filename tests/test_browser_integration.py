@@ -24,7 +24,7 @@ def png_size(image):
 
 def test_actual_screenshot_scale_long_page_and_limit_recovery():
     async def scenario():
-        render = Text2ImgRender(Settings(_env_file=None, BROWSER_MAX_RENDERS=3))
+        render = Text2ImgRender(Settings(_env_file=None, RENDER_BROWSER_COUNT=1, BROWSER_MAX_RENDERS=3))
         try:
             for level, expected in [("normal", (320, 240)), ("high", (416, 312)), ("ultra", (576, 432))]:
                 image = await render.html2pic_bytes("<style>body{margin:0}</style><h1>你好 🌏</h1>",
@@ -169,6 +169,97 @@ def test_http_accepts_large_valid_embedded_data_uri():
                         "options": {"viewport_width": 320, "viewport_height": 240}})
             assert response.status_code == 200, response.text[:200] if response.status_code != 200 else ""
             assert png_size(response.content) == (320, 240)
+        finally:
+            await render.terminate()
+    asyncio.run(scenario())
+
+
+def _decode_png_rgba_first_pixel_and_hash(image: bytes) -> tuple[tuple[int, int], int, bytes, bytes]:
+    """Parse IHDR + IDAT via stdlib zlib to verify actual pixel transparency and RGBA parity."""
+    assert image.startswith(b"\x89PNG\r\n\x1a\n")
+    pos = 8
+    width = height = color_type = 0
+    idat = bytearray()
+    while pos < len(image):
+        length = struct.unpack(">I", image[pos : pos + 4])[0]
+        kind = image[pos + 4 : pos + 8]
+        chunk_data = image[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, bit_depth, color_type = struct.unpack(">IIBB", chunk_data[:10])
+            assert bit_depth == 8
+        elif kind == b"IDAT":
+            idat.extend(chunk_data)
+        elif kind == b"IEND":
+            break
+    raw = zlib.decompress(bytes(idat))
+    bpp = 4 if color_type == 6 else 3
+    stride = width * bpp
+    # Reconstruct unfiltered scanlines to compare true pixel values across different zlib/filter choices.
+    prev = bytearray(stride)
+    pixels = bytearray()
+    offset = 0
+    for _ in range(height):
+        ftype = raw[offset]
+        offset += 1
+        row = bytearray(raw[offset : offset + stride])
+        offset += stride
+        for i in range(stride):
+            a = row[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if ftype == 1:
+                row[i] = (row[i] + a) & 0xFF
+            elif ftype == 2:
+                row[i] = (row[i] + b) & 0xFF
+            elif ftype == 3:
+                row[i] = (row[i] + ((a + b) >> 1)) & 0xFF
+            elif ftype == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        pixels.extend(row)
+        prev = row
+    import hashlib
+    return (width, height), color_type, hashlib.sha256(pixels).digest(), bytes(pixels[:bpp])
+
+
+def test_fast_png_matches_standard_dimensions_and_dpr_and_transparency():
+    async def scenario():
+        render = Text2ImgRender(Settings(_env_file=None, RENDER_CONCURRENCY=2, RENDER_BROWSER_COUNT=2))
+        try:
+            html = "<style>body{margin:0;background:transparent}h1{margin:0;color:#222}</style><h1>Fast PNG 你好</h1>"
+            for level, scale, expected in [
+                ("normal", "device", (320, 240)),
+                ("high", "device", (416, 312)),
+                ("ultra", "device", (576, 432)),
+                ("ultra", "css", (320, 240)),
+            ]:
+                base_kwargs = dict(
+                    viewport_width=320,
+                    viewport_height=240,
+                    device_scale_factor_level=level,
+                    scale=scale,
+                    omit_background=True,
+                )
+                std_img = await render.html2pic_bytes(html, ScreenshotOptions(encoding="default", **base_kwargs))
+                fast_img = await render.html2pic_bytes(html, ScreenshotOptions(encoding="fast", **base_kwargs))
+                std_size, std_ct, std_hash, std_px = _decode_png_rgba_first_pixel_and_hash(std_img)
+                fast_size, fast_ct, fast_hash, fast_px = _decode_png_rgba_first_pixel_and_hash(fast_img)
+                assert std_size == fast_size == expected
+                assert std_ct == fast_ct == 6  # RGBA
+                assert fast_px[3] == 0  # verified truly transparent background pixel
+                assert fast_hash == std_hash  # bit-for-bit identical decoded RGBA pixels!
+            # Verify 2-browser pool renders concurrently with zero leaked contexts.
+            imgs = await asyncio.gather(
+                render.html2pic_bytes(html, ScreenshotOptions(viewport_width=320, viewport_height=240, encoding="fast")),
+                render.html2pic_bytes(html, ScreenshotOptions(viewport_width=320, viewport_height=240, encoding="default")),
+            )
+            assert [png_size(i) for i in imgs] == [(320, 240), (320, 240)]
+            assert all(
+                s.browser is None or len(s.browser.contexts) == 0 for s in render._pool
+            )
         finally:
             await render.terminate()
     asyncio.run(scenario())

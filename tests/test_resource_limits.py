@@ -20,7 +20,12 @@ from t2i_service.render import (
 
 
 def config(**kwargs):
-    return Settings(_env_file=None, **kwargs)
+    defaults = {
+        "RENDER_FAST_PNG": False,
+        "PERSIST_BINARY_IMAGES": False,
+    }
+    defaults.update(kwargs)
+    return Settings(_env_file=None, **defaults)
 
 
 @pytest.mark.parametrize("html,options", [
@@ -133,7 +138,7 @@ def fake_driver():
 def test_concurrent_first_renders_launch_one_browser_and_close_all_contexts():
     async def scenario():
         starter, driver, browser, context, page = fake_driver()
-        render = Text2ImgRender(config())
+        render = Text2ImgRender(config(RENDER_BROWSER_COUNT=1))
         with patch("t2i_service.render.engine.async_playwright", return_value=starter):
             result = await asyncio.gather(*(render.html2pic_bytes("hi", ScreenshotOptions()) for _ in range(4)))
         assert result == [b"png"] * 4
@@ -141,6 +146,375 @@ def test_concurrent_first_renders_launch_one_browser_and_close_all_contexts():
         assert browser.new_context.await_count == 4
         assert context.close.await_count == 4
         assert render._active == 0
+    asyncio.run(scenario())
+
+
+def test_browser_pool_spreads_concurrent_renders_and_isolates_slot_failure():
+    async def scenario():
+        _, _, browser1, ctx1, page1 = fake_driver()
+        _, _, browser2, ctx2, page2 = fake_driver()
+        _, _, browser1_reborn, ctx1_reborn, _ = fake_driver()
+        driver = MagicMock()
+        driver.chromium.launch = AsyncMock(side_effect=[browser1, browser2, browser1_reborn])
+        driver.stop = AsyncMock()
+        starter = MagicMock(start=AsyncMock(return_value=driver))
+
+        started1, started2 = asyncio.Event(), asyncio.Event()
+        release2 = asyncio.Event()
+
+        async def fail_shot1(**kwargs):
+            started1.set()
+            await started2.wait()
+            browser1.is_connected.return_value = False
+            raise RuntimeError("slot 0 crashed")
+
+        async def slow_shot2(**kwargs):
+            started2.set()
+            await release2.wait()
+            return b"slot2-png"
+
+        page1.screenshot.side_effect = fail_shot1
+        page2.screenshot.side_effect = slow_shot2
+        ctx1.close.side_effect = RuntimeError("target closed")
+
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=2, RENDER_BROWSER_COUNT=2))
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
+            t1 = asyncio.create_task(render.html2pic_bytes("one", ScreenshotOptions()))
+            t2 = asyncio.create_task(render.html2pic_bytes("two", ScreenshotOptions()))
+            try:
+                await asyncio.wait_for(started1.wait(), 2)
+                await asyncio.wait_for(started2.wait(), 2)
+                with pytest.raises(RuntimeError, match="slot 0 crashed"):
+                    await t1
+            finally:
+                release2.set()
+            # Sibling slot 1 keeps running unaffected and completes cleanly.
+            assert await t2 == b"slot2-png"
+            assert render._active == 0
+            # Driver was NOT stopped while slot 1 was active.
+            driver.stop.assert_not_awaited()
+            # Subsequent single render uses healthy connected slot 1 with zero relaunch delay.
+            assert await render.html2pic_bytes("healthy-slot", ScreenshotOptions()) == b"slot2-png"
+            # Closing slot 1 forces slot 0 to relaunch cleanly on the shared driver.
+            browser2.is_connected.return_value = False
+            assert await render.html2pic_bytes("recovered", ScreenshotOptions()) == b"png"
+
+    asyncio.run(scenario())
+
+
+def test_browser_pool_staggers_rotation_without_blocking_sibling():
+    async def scenario():
+        _, _, b1, ctx1, _ = fake_driver()
+        _, _, b2, ctx2, _ = fake_driver()
+        driver = MagicMock()
+        driver.chromium.launch = AsyncMock(side_effect=[b1, b2])
+        driver.stop = AsyncMock()
+        starter = MagicMock(start=AsyncMock(return_value=driver))
+
+        closing_browser1, release_browser1 = asyncio.Event(), asyncio.Event()
+
+        async def slow_browser_close1():
+            closing_browser1.set()
+            await release_browser1.wait()
+
+        b1.close.side_effect = slow_browser_close1
+        # Slot 0 rotates after 1 render; slot 1 rotates after 2 renders.
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=2, RENDER_BROWSER_COUNT=2, BROWSER_MAX_RENDERS=2))
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
+            first = asyncio.create_task(render.html2pic_bytes("one", ScreenshotOptions()))
+            try:
+                await asyncio.wait_for(closing_browser1.wait(), 2)
+                # While slot 0 is actively closing its rotated browser, slot 1 serves traffic cleanly.
+                assert await render.html2pic_bytes("two", ScreenshotOptions()) == b"png"
+            finally:
+                release_browser1.set()
+            assert await first == b"png"
+            b1.close.assert_awaited_once()
+            b2.close.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_monitor_recovery_after_failed_close_never_wedges_renderer():
+    """H1 regression: failed close during idle monitor start() must drain & recover cleanly."""
+    async def scenario():
+        _, _, b1, _, _ = fake_driver()
+        _, _, b2, _, _ = fake_driver()
+        driver1 = MagicMock(chromium=MagicMock(launch=AsyncMock(return_value=b1)), stop=AsyncMock())
+        driver2 = MagicMock(chromium=MagicMock(launch=AsyncMock(return_value=b2)), stop=AsyncMock())
+        starter = MagicMock(start=AsyncMock(side_effect=[driver1, driver2]))
+
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=2, RENDER_BROWSER_COUNT=2))
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
+            await render.start()
+            assert render.healthy
+            # Disconnect primary browser and make its close() fail.
+            b1.is_connected.return_value = False
+            b1.close.side_effect = RuntimeError("stuck close")
+            # Monitor calls start(): must drain doomed driver1 and bring up healthy driver2 + b2.
+            await render.start()
+            driver1.stop.assert_awaited_once()
+            assert render.healthy
+            assert not render._is_driver_recycling
+            assert await render.html2pic_bytes("after-recovery", ScreenshotOptions()) == b"png"
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_slot_waiter_does_not_retire_healthy_browser():
+    """M1 regression: cancelling while waiting for slot.lock must not mark context_error."""
+    async def scenario():
+        starter, _, browser, context, _ = fake_driver()
+        in_new_context, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_new_context(**kwargs):
+            in_new_context.set()
+            await release.wait()
+            return context
+
+        browser.new_context.side_effect = slow_new_context
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=2, RENDER_BROWSER_COUNT=1, BROWSER_MAX_RENDERS=10))
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
+            await render.start()
+            t1 = asyncio.create_task(render.html2pic_bytes("one", ScreenshotOptions()))
+            try:
+                await asyncio.wait_for(in_new_context.wait(), 2)
+                t2 = asyncio.create_task(render.html2pic_bytes("two", ScreenshotOptions()))
+                await asyncio.sleep(0)
+                t2.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await t2
+            finally:
+                release.set()
+            assert await t1 == b"png"
+            # Healthy browser was NOT retired and only 1 real render was counted.
+            browser.close.assert_not_awaited()
+            assert render._pool[0].renders == 1
+            assert not render._pool[0].recycle_pending
+            assert render._active == 0
+
+    asyncio.run(scenario())
+
+
+def test_old_browser_delayed_cleanup_cannot_retire_replacement():
+    """M3 regression: delayed failure on browser gen 1 must not poison replacement gen 2."""
+    async def scenario():
+        _, _, b1, ctx1, _ = fake_driver()
+        _, _, b2, ctx2, _ = fake_driver()
+        driver = MagicMock(chromium=MagicMock(launch=AsyncMock(side_effect=[b1, b2])), stop=AsyncMock())
+        starter = MagicMock(start=AsyncMock(return_value=driver))
+
+        closing1, release1 = asyncio.Event(), asyncio.Event()
+
+        async def delayed_fail_close1():
+            closing1.set()
+            await release1.wait()
+            raise RuntimeError("old context dead")
+
+        ctx1.close.side_effect = delayed_fail_close1
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=2, RENDER_BROWSER_COUNT=1, BROWSER_MAX_RENDERS=10))
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
+            t1 = asyncio.create_task(render.html2pic_bytes("one", ScreenshotOptions()))
+            try:
+                await asyncio.wait_for(closing1.wait(), 2)
+                b1.is_connected.return_value = False
+                # Second render replaces disconnected b1 with b2 while t1's old ctx1 is still closing.
+                assert await render.html2pic_bytes("two", ScreenshotOptions()) == b"png"
+                assert render._pool[0].browser is b2
+            finally:
+                release1.set()
+            assert await t1 == b"png"
+            # Replacement b2 remains healthy and was not recycled by b1's delayed failure.
+            assert render._pool[0].browser is b2
+            assert not render._pool[0].recycle_pending
+            b2.close.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_old_gen_final_release_completes_draining_replacement():
+    """R2-H1 regression: delayed old-gen release reaching active==0 must close draining replacement."""
+    async def scenario():
+        _, _, b1, ctx1, _ = fake_driver()
+        _, _, b2, ctx2, _ = fake_driver()
+        driver = MagicMock(chromium=MagicMock(launch=AsyncMock(side_effect=[b1, b2])), stop=AsyncMock())
+        starter = MagicMock(start=AsyncMock(return_value=driver))
+
+        closing1, release1 = asyncio.Event(), asyncio.Event()
+
+        async def delayed_close1():
+            closing1.set()
+            await release1.wait()
+
+        ctx1.close.side_effect = delayed_close1
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=2, RENDER_BROWSER_COUNT=1, BROWSER_MAX_RENDERS=1))
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
+            t1 = asyncio.create_task(render.html2pic_bytes("one", ScreenshotOptions()))
+            try:
+                await asyncio.wait_for(closing1.wait(), 2)
+                b1.is_connected.return_value = False
+                # B runs on replacement b2 and marks b2 draining while A still holds active==1.
+                assert await render.html2pic_bytes("two", ScreenshotOptions()) == b"png"
+                assert render._pool[0].recycle_pending
+                b2.close.assert_not_awaited()
+            finally:
+                release1.set()
+            assert await t1 == b"png"
+            # When A's old-gen cleanup finishes and active hits 0, b2 MUST be closed cleanly.
+            b2.close.assert_awaited_once()
+            assert not render._pool[0].recycle_pending
+            assert render._active == 0
+
+    asyncio.run(scenario())
+
+
+def test_failed_new_context_marks_slot_draining_before_releasing_lock():
+    """R2-M3 regression: queued waiter must not enter browser after new_context() fails."""
+    async def scenario():
+        starter, _, browser, context, _ = fake_driver()
+        in_new_ctx, release = asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        async def fail_first(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                in_new_ctx.set()
+                await release.wait()
+                raise RuntimeError("context alloc failed")
+            return context
+
+        browser.new_context.side_effect = fail_first
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=2, RENDER_BROWSER_COUNT=1, BROWSER_MAX_RENDERS=10))
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
+            await render.start()
+            t1 = asyncio.create_task(render.html2pic_bytes("one", ScreenshotOptions()))
+            try:
+                await asyncio.wait_for(in_new_ctx.wait(), 2)
+                t2 = asyncio.create_task(render.html2pic_bytes("two", ScreenshotOptions()))
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            with pytest.raises(RuntimeError, match="context alloc failed"):
+                await t1
+            with pytest.raises(RenderBusyError):
+                await t2
+            assert calls == 1
+            browser.close.assert_awaited_once()
+            assert render._active == 0
+
+    asyncio.run(scenario())
+
+
+def test_failed_start_retry_drains_doomed_driver():
+    """R2-M2 regression: failing launch on retry inside start() still drains doomed driver."""
+    async def scenario():
+        _, _, b1, _, _ = fake_driver()
+        driver1 = MagicMock(chromium=MagicMock(launch=AsyncMock(return_value=b1)), stop=AsyncMock())
+        driver2 = MagicMock(
+            chromium=MagicMock(launch=AsyncMock(side_effect=RuntimeError("launch boom"))),
+            stop=AsyncMock(),
+        )
+        starter = MagicMock(start=AsyncMock(side_effect=[driver1, driver2]))
+
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=2, RENDER_BROWSER_COUNT=2))
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
+            await render.start()
+            b1.is_connected.return_value = False
+            b1.close.side_effect = RuntimeError("stuck")
+            with pytest.raises(RuntimeError, match="launch boom"):
+                await render.start()
+            driver1.stop.assert_awaited_once()
+            driver2.stop.assert_awaited_once()
+            assert render.playwright is None
+            assert not render._is_driver_recycling
+
+    asyncio.run(scenario())
+
+
+def test_idle_aged_pool_rotates_cleanly_instead_of_returning_429():
+    """R2-M4 regression: idle browsers aged past 2x BROWSER_MAX_AGE must rotate, not 429."""
+    async def scenario():
+        starter, driver, browser, _, _ = fake_driver()
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=2, RENDER_BROWSER_COUNT=2, BROWSER_MAX_AGE=10))
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
+            await render.start()
+            await asyncio.gather(
+                render.html2pic_bytes("one", ScreenshotOptions()),
+                render.html2pic_bytes("two", ScreenshotOptions()),
+            )
+            # Age both idle slots well past 2 * BROWSER_MAX_AGE.
+            for slot in render._pool:
+                slot.started -= 100
+            assert await render.html2pic_bytes("after-idle-age", ScreenshotOptions()) == b"png"
+            assert browser.close.await_count >= 1
+            assert render.healthy
+
+    asyncio.run(scenario())
+
+
+def test_pool_metrics_exclude_draining_and_driver_recovery(monkeypatch):
+    """M10 regression: ready gauge excludes draining slots and global driver recovery."""
+    registry = CollectorRegistry()
+    g_size = Gauge("pool_size", "size", registry=registry)
+    g_ready = Gauge("pool_ready", "ready", registry=registry)
+    g_draining = Gauge("pool_draining", "draining", registry=registry)
+    g_conn = Gauge("pool_conn", "conn", registry=registry)
+    monkeypatch.setattr(engine, "BROWSER_POOL_SIZE", g_size)
+    monkeypatch.setattr(engine, "BROWSER_POOL_READY", g_ready)
+    monkeypatch.setattr(engine, "BROWSER_POOL_DRAINING", g_draining)
+    monkeypatch.setattr(engine, "BROWSER_CONNECTED", g_conn)
+
+    async def scenario():
+        starter, _, _, _, _ = fake_driver()
+        render = Text2ImgRender(config(RENDER_CONCURRENCY=2, RENDER_BROWSER_COUNT=2))
+        assert registry.get_sample_value("pool_size") == 2
+        assert registry.get_sample_value("pool_ready") == 0
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
+            await render.start()
+            assert registry.get_sample_value("pool_ready") == 1
+            assert registry.get_sample_value("pool_conn") == 1
+            render._pool[0].recycle_pending = True
+            render._update_pool_metrics()
+            assert registry.get_sample_value("pool_ready") == 0
+            assert registry.get_sample_value("pool_draining") == 1
+            assert registry.get_sample_value("pool_conn") == 1
+            render._pool[0].recycle_pending = False
+            render._mark_driver_recycle(render._driver_gen)
+            assert registry.get_sample_value("pool_ready") == 0
+            assert not render.healthy
+
+    asyncio.run(scenario())
+
+
+def test_fast_png_shares_screenshot_deadline_and_falls_back_when_oversized():
+    import base64
+
+    async def scenario():
+        starter, _, _, context, page = fake_driver()
+        cdp = MagicMock()
+        cdp.send = AsyncMock(
+            side_effect=lambda method, params=None: (
+                {"data": base64.b64encode(b"x" * 20).decode()}
+                if method == "Page.captureScreenshot"
+                else {}
+            )
+        )
+        cdp.detach = AsyncMock()
+        context.new_cdp_session = AsyncMock(return_value=cdp)
+        page.screenshot = AsyncMock(return_value=b"small")
+
+        render = Text2ImgRender(config(RENDER_MAX_IMAGE_BYTES=10))
+        with patch("t2i_service.render.engine.async_playwright", return_value=starter):
+            img = await render.html2pic_bytes(
+                "hi", ScreenshotOptions(type="png", encoding="fast", timeout=500)
+            )
+        assert img == b"small"
+        page.screenshot.assert_awaited_once()
+        assert "encoding" not in page.screenshot.call_args.kwargs
+        assert 0 < page.screenshot.call_args.kwargs["timeout"] <= 500
+        cdp.detach.assert_awaited_once()
+
     asyncio.run(scenario())
 
 

@@ -43,6 +43,9 @@ URLs, process IDs, and exception messages.
   `t2i_render_active_pages` track occupied slots, queued requests, and open pages.
 - `t2i_render_duration_seconds` measures render latency by result and scale.
   `t2i_render_viewport_pixels` measures the viewport after device scaling.
+- `t2i_browser_pool_size`, `t2i_browser_pool_ready`, and
+  `t2i_browser_pool_draining` track configured browser pool slots, connected
+  browsers accepting work, and slots draining for staggered rotation.
 - `t2i_browser_rotations_total` counts rotations by reason (`max_renders`,
   `max_age`, `context_error`, `disconnected`).
 - `t2i_image_storage_operations_total` counts S3 operations by operation and

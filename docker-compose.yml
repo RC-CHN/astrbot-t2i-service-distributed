@@ -13,6 +13,10 @@ services:
       - S3_SECRET_ACCESS_KEY=minioadmin
       - S3_BUCKET_NAME=text2img
       - REDIS_URL=redis://redis:6379/0
+      - RENDER_CONCURRENCY=${RENDER_CONCURRENCY:-2}
+      - RENDER_BROWSER_COUNT=${RENDER_BROWSER_COUNT:-2}
+      - RENDER_FAST_PNG=${RENDER_FAST_PNG:-false}
+      - PERSIST_BINARY_IMAGES=${PERSIST_BINARY_IMAGES:-false}
       - METRICS_ENABLED=${METRICS_ENABLED:-false}
       - METRICS_TOKEN=${METRICS_TOKEN:-}
     depends_on:

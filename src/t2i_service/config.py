@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     IMAGE_DOWNLOAD_CONCURRENCY: int = Field(default=16, ge=1, le=128)
 
     RENDER_CONCURRENCY: int = Field(default=2, ge=1, le=16)
+    RENDER_BROWSER_COUNT: int = Field(default=2, ge=1, le=8)
     RENDER_QUEUE_SIZE: int = Field(default=4, ge=0, le=100)
     RENDER_QUEUE_TIMEOUT: float = Field(default=10, gt=0)
     RENDER_TIMEOUT: float = Field(default=30, gt=0)
@@ -33,6 +34,8 @@ class Settings(BaseSettings):
     RENDER_MAX_IMAGE_BYTES: int = Field(default=16777216, gt=0)
     RENDER_MAX_RESOURCE_REQUESTS: int = Field(default=100, ge=0)
     RENDER_JAVASCRIPT_ENABLED: bool = True
+    RENDER_FAST_PNG: bool = False
+    PERSIST_BINARY_IMAGES: bool = False
     BROWSER_MAX_RENDERS: int = Field(default=100, ge=1)
     BROWSER_MAX_AGE: float = Field(default=600, gt=0)
 

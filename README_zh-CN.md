@@ -45,6 +45,7 @@ html 转 img
       - `normal`: 设备像素比 1.0（默认）
       - `high`: 设备像素比 1.3
       - `ultra`: 设备像素比 1.8
+    - encoding (Literal["default", "fast"], optional): PNG 编码模式；设为 `fast` 时通过 Chromium CDP `optimizeForSpeed=true` 加速无损 PNG 编码（约提速 39–47%，体积增加约 35%，超出字节上限自动回退标准 PNG）。
 
 ### GET /text2img/data/{id}
 
@@ -58,6 +59,7 @@ html 转 img
 | 环境变量 | 默认值 | 含义 |
 | --- | --- | --- |
 | `RENDER_CONCURRENCY` | `2` | 每个 worker 同时渲染数 |
+| `RENDER_BROWSER_COUNT` | `2` | 每个 worker 进程内独立 Chromium 浏览器池大小（实际取 `min(RENDER_BROWSER_COUNT, RENDER_CONCURRENCY)`，默认 `2×1` 并行与错峰轮换） |
 | `RENDER_QUEUE_SIZE` | `4` | 可等待请求数，满后返回 429/Retry-After |
 | `RENDER_QUEUE_TIMEOUT` | `10` | 等待渲染槽位秒数 |
 | `RENDER_TIMEOUT` | `30` | 渲染总时限秒数，不包括排队、存储和异常时最多 15 秒清理 |
@@ -71,6 +73,8 @@ html 转 img
 | `RENDER_MAX_IMAGE_BYTES` | `16777216` | 编码后图片字节上限 |
 | `RENDER_MAX_RESOURCE_REQUESTS` | `100` | 每次渲染外部资源请求数上限 |
 | `RENDER_JAVASCRIPT_ENABLED` | `true` | 保留图表等模板兼容性；静态模板可设为 false |
+| `RENDER_FAST_PNG` | `false` | 设为 `true` 时默认对整页无裁剪 PNG 启用 CDP `optimizeForSpeed=true` 加速编码（也可按请求传 `options.encoding="fast"` 或 `"default"` 覆盖） |
+| `PERSIST_BINARY_IMAGES` | `false` | 二进制返回模式（`json: false`）是否仍写入 S3/Redis；默认跳过以消除无效存储写入与缓存驱逐（注意 `/readyz` 仍要求至少一个存储依赖在线） |
 | `BROWSER_MAX_RENDERS` / `BROWSER_MAX_AGE` | `100` / `600` | 浏览器轮换请求数/秒数 |
 | `S3_UPLOAD_CONCURRENCY` | `2` | 同时上传数 |
 | `IMAGE_DOWNLOAD_CONCURRENCY` | `16` | 独立图片下载并发数，不占渲染队列；满后返回 429 |
@@ -92,4 +96,4 @@ Docker 镜像锁定 Python 摘要与 `uv.lock` 导出的依赖，以 UID/GID 100
 
 测试：`uv run --frozen pytest tests -q`。安装锁定浏览器后，运行 `RUN_BROWSER_TESTS=1 uv run --frozen pytest tests -q` 可额外验证真实 Chromium 长图、DPR、资源挂起、并发过载和浏览器恢复。
 
-版本变更与升级说明见 [CHANGELOG](CHANGELOG.md)。正式版本镜像为 `ghcr.io/rc-chn/astrbot-t2i-service-distributed:0.2.0`。
+版本变更与升级说明见 [CHANGELOG](CHANGELOG.md)。正式版本镜像为 `ghcr.io/rc-chn/astrbot-t2i-service-distributed:0.3.0`。

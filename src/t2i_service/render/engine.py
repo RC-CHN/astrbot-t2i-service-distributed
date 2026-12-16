@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import math
 import re
 import sys
@@ -22,6 +23,9 @@ from ..core.concurrency import complete_before_cancel
 from ..core.util import generate_data_path, utf8_byte_length
 from ..observability.metrics import (
     BROWSER_CONNECTED,
+    BROWSER_POOL_DRAINING,
+    BROWSER_POOL_READY,
+    BROWSER_POOL_SIZE,
     BROWSER_ROTATIONS,
     BROWSER_STARTS,
     RENDER_ACTIVE_PAGES,
@@ -97,6 +101,52 @@ _STOP_AND_MEASURE_SCRIPT = """(stop) => {
     }
     return {
         ready: !stop,
+        width: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0),
+        height: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0),
+    };
+}"""
+
+_PREPARE_FAST_SCREENSHOT_SCRIPT = """async ({ disableAnimations, hideCaret, jsEnabled }) => {
+    const settleAnimations = () => {
+        let count = 0;
+        if (!disableAnimations || typeof document.getAnimations !== 'function') {
+            return count;
+        }
+        for (const anim of document.getAnimations({ subtree: true })) {
+            if (anim.playbackRate === 0) {
+                continue;
+            }
+            count += 1;
+            const timing = anim.effect?.getTiming?.();
+            const computed = anim.effect?.getComputedTiming?.();
+            if (
+                computed?.endTime === Infinity
+                || timing?.iterations === Infinity
+                || timing?.duration === Infinity
+            ) {
+                anim.cancel();
+            } else {
+                try { anim.finish(); } catch { anim.cancel(); }
+            }
+        }
+        return count;
+    };
+    const touched = settleAnimations();
+    if (hideCaret) {
+        const style = document.createElement('style');
+        style.textContent = '*, *::before, *::after { caret-color: transparent !important; }';
+        (document.head || document.documentElement).appendChild(style);
+    }
+    if (touched > 0) {
+        // Flush animation finish/cancel handlers and settle any newly triggered animations.
+        await Promise.resolve();
+        if (jsEnabled && typeof requestAnimationFrame === 'function') {
+            await new Promise(resolve => requestAnimationFrame(() => resolve()));
+        }
+        settleAnimations();
+        await Promise.resolve();
+    }
+    return {
         width: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0),
         height: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0),
     };
@@ -228,6 +278,26 @@ class ScreenshotOptions(BaseModel):
     viewport_width: int | None = Field(default=None, gt=0)
     viewport_height: int | None = Field(default=None, gt=0)
     device_scale_factor_level: Literal["normal", "high", "ultra", None] = None
+    encoding: Literal["default", "fast", None] = None
+
+
+class _BrowserSlot:
+    """Lifecycle state for one independent Chromium browser in the worker pool."""
+
+    def __init__(self, index: int, first_max_renders: int, first_max_age: float):
+        self.index = index
+        self.browser: Browser | None = None
+        self.browser_gen = 0
+        self.driver_gen = 0
+        self.lock = asyncio.Lock()
+        self.active = 0
+        self.renders = 0
+        self.started = 0.0
+        self.recycle_pending = False
+        self.recycle_reason: str | None = None
+        self.first_max_renders = first_max_renders
+        self.first_max_age = first_max_age
+        self.rotated_once = False
 
 
 class Text2ImgRender:
@@ -236,22 +306,75 @@ class Text2ImgRender:
     def __init__(self, config=None):
         self.config = config or settings
         self.playwright: Playwright | None = None
-        self.browser: Browser | None = None
-        self._lock = asyncio.Lock()
+        self._driver_lock = asyncio.Lock()
+        self._driver_gen = 0
+        self._driver_recycle_gen: int | None = None
+        self._driver_start_task: asyncio.Task | None = None
+        self._browser_gen_seq = 0
+        self._in_flight_launches = 0
         self._slots = asyncio.Semaphore(self.config.RENDER_CONCURRENCY)
         self._pending = 0
-        self._active = 0
-        self._renders = 0
-        self._started = 0.0
         self._stopping = False
-        self._recycle_pending = False
-        self._recycle_reason: str | None = None
+        pool_size = max(1, min(self.config.RENDER_BROWSER_COUNT, self.config.RENDER_CONCURRENCY))
+        # Stagger initial rotation thresholds across pool slots so browsers avoid draining together.
+        self._pool = [
+            _BrowserSlot(
+                index=i,
+                first_max_renders=max(1, round(self.config.BROWSER_MAX_RENDERS * (i + 1) / pool_size)),
+                first_max_age=self.config.BROWSER_MAX_AGE * (i + 1) / pool_size,
+            )
+            for i in range(pool_size)
+        ]
+        self._update_pool_metrics()
+
+    @property
+    def _is_driver_recycling(self) -> bool:
+        return self.playwright is not None and self._driver_recycle_gen == self._driver_gen
+
+    @property
+    def browser(self) -> Browser | None:
+        """Primary connected browser (or None when idle/rotated), kept for compatibility."""
+        for slot in self._pool:
+            if slot.browser is not None and slot.browser.is_connected():
+                return slot.browser
+        return None
+
+    @property
+    def _active(self) -> int:
+        return sum(slot.active for slot in self._pool)
 
     @property
     def healthy(self):
         # Disconnected/recycled browsers recover on the next request. Readiness must
-        # not strand an idle worker after routine rotation.
-        return not self._stopping and self.playwright is not None
+        # not strand an idle worker after routine rotation, but must surface pending
+        # global driver recovery.
+        return not self._stopping and self.playwright is not None and not self._is_driver_recycling
+
+    def _update_pool_metrics(self) -> None:
+        connected = sum(
+            1 for slot in self._pool if slot.browser is not None and slot.browser.is_connected()
+        )
+        draining = sum(1 for slot in self._pool if slot.recycle_pending)
+        if self._stopping or self._is_driver_recycling:
+            ready = 0
+        else:
+            ready = sum(
+                1
+                for slot in self._pool
+                if slot.browser is not None
+                and slot.browser.is_connected()
+                and not slot.recycle_pending
+            )
+        with suppress(Exception):
+            BROWSER_POOL_SIZE.set(len(self._pool))
+            BROWSER_POOL_READY.set(ready)
+            BROWSER_POOL_DRAINING.set(draining)
+            BROWSER_CONNECTED.set(1 if connected > 0 else 0)
+
+    def _mark_driver_recycle(self, driver_gen: int) -> None:
+        if self.playwright is not None and driver_gen == self._driver_gen:
+            self._driver_recycle_gen = driver_gen
+            self._update_pool_metrics()
 
     @asynccontextmanager
     async def _admit(self):
@@ -282,64 +405,306 @@ class Text2ImgRender:
                 with suppress(Exception):
                     RENDER_IN_PROGRESS.dec()
 
-    def _browser_disconnected(self, browser: Browser) -> None:
-        if self.browser is browser:
-            with suppress(Exception):
-                BROWSER_CONNECTED.set(0)
+    def _on_slot_disconnected(self, slot: _BrowserSlot, browser: Browser) -> None:
+        if slot.browser is browser:
+            self._update_pool_metrics()
 
-    async def _close_browser_locked(self):
-        browser, self.browser = self.browser, None
-        if browser is not None:
-            try:
-                await asyncio.wait_for(browser.close(), 5)
-            except Exception as exc:
-                logger.warning("Browser close failed; stopping driver: {}", exc)
-                await self._stop_driver_locked()
-            finally:
-                with suppress(Exception):
-                    BROWSER_CONNECTED.set(0)
-        self._renders = 0
-        self._recycle_pending = False
-        self._recycle_reason = None
+    async def _start_driver_owned(self) -> tuple[Playwright, int]:
+        """Start Playwright in an owned, bounded task so cancellation/hangs never orphan it."""
+        async with self._driver_lock:
+            if self._stopping:
+                raise RenderBusyError("renderer shutting down", budget="render_shutdown")
+            if self._is_driver_recycling:
+                raise RenderBusyError("browser recycling; retry shortly", budget="browser_recycling")
+            if self.playwright is not None:
+                return self.playwright, self._driver_gen
+            if self._driver_start_task is None or self._driver_start_task.done():
+                async def _launch_driver() -> Playwright:
+                    manager = async_playwright()
+                    driver: Playwright | None = None
+                    try:
+                        async with asyncio.timeout(15):
+                            driver = await manager.start()
+                    except BaseException:
+                        # Dispose any partially established Playwright connection even if
+                        # terminate() cancels _driver_start_task mid-cleanup.
+                        async def _cleanup_partial() -> None:
+                            with suppress(Exception):
+                                async with asyncio.timeout(5):
+                                    await manager.__aexit__(None, None, None)
+
+                        await complete_before_cancel(_cleanup_partial())
+                        raise
+                    if self._stopping:
+                        async def _stop_late() -> None:
+                            with suppress(Exception):
+                                async with asyncio.timeout(5):
+                                    await driver.stop()
+
+                        await complete_before_cancel(_stop_late())
+                        raise RenderBusyError("renderer shutting down", budget="render_shutdown")
+                    self._driver_gen += 1
+                    self._driver_recycle_gen = None
+                    self.playwright = driver
+                    return driver
+
+                self._driver_start_task = asyncio.create_task(_launch_driver())
+            start_task = self._driver_start_task
+
+        try:
+            async with asyncio.timeout(15):
+                driver = await asyncio.shield(start_task)
+        except BaseException:
+            if start_task.done() and self._driver_start_task is start_task:
+                self._driver_start_task = None
+            raise
+        if self._driver_start_task is start_task:
+            self._driver_start_task = None
+        return driver, self._driver_gen
 
     async def _stop_driver_locked(self):
-        driver, self.playwright = self.playwright, None
-        if driver is not None:
-            try:
-                await asyncio.wait_for(driver.stop(), 5)
-            except Exception as exc:
-                logger.warning("Playwright driver shutdown failed: {}", exc)
+        pending_start, self._driver_start_task = self._driver_start_task, None
+        if pending_start is not None and not pending_start.done():
+            pending_start.cancel()
 
-    async def _ensure_browser_locked(self):
+            async def _await_pending() -> None:
+                with suppress(BaseException):
+                    async with asyncio.timeout(6):
+                        await pending_start
+
+            await complete_before_cancel(_await_pending())
+        driver = self.playwright
+        stopped_gen = self._driver_gen
+        if driver is not None:
+            for slot in self._pool:
+                if slot.driver_gen == stopped_gen:
+                    slot.browser = None
+                    slot.renders = 0
+                    slot.recycle_pending = False
+                    slot.recycle_reason = None
+            try:
+                async def _stop_it() -> None:
+                    try:
+                        async with asyncio.timeout(5):
+                            await driver.stop()
+                    except Exception as exc:
+                        logger.warning("Playwright driver shutdown failed: {}", exc)
+
+                await complete_before_cancel(_stop_it())
+            finally:
+                if self.playwright is driver:
+                    self.playwright = None
+                self._driver_recycle_gen = None
+        else:
+            self._driver_recycle_gen = None
+
+    async def _close_slot_browser_locked(
+        self, slot: _BrowserSlot, *, expected_driver_gen: int | None = None
+    ) -> bool:
+        """Close one slot's browser with cancellation-preserving timeout. Returns False on failure."""
+        if expected_driver_gen is not None and slot.driver_gen != expected_driver_gen:
+            return True
+        browser, slot.browser = slot.browser, None
+        old_driver_gen = slot.driver_gen
+        ok = True
+        try:
+            if browser is not None:
+                try:
+                    async with asyncio.timeout(5):
+                        await browser.close()
+                except asyncio.CancelledError:
+                    # Interrupted close leaves browser state uncertain; require driver recovery.
+                    self._mark_driver_recycle(old_driver_gen)
+                    raise
+                except Exception as exc:
+                    ok = False
+                    logger.warning("Browser slot {} close failed: {}", slot.index, exc)
+        finally:
+            slot.renders = 0
+            slot.recycle_pending = False
+            slot.recycle_reason = None
+            self._update_pool_metrics()
+        return ok
+
+    async def _close_draining_slot_locked(self, slot: _BrowserSlot) -> bool:
+        """Close a slot that is already draining with zero active reservations. Returns True if driver drain needed."""
+        if slot.active != 0 or not slot.recycle_pending:
+            return False
+        reason = slot.recycle_reason or "other"
+        old_driver_gen = slot.driver_gen
+        slot.rotated_once = True
+        close_ok = await self._close_slot_browser_locked(slot)
+        with suppress(Exception):
+            BROWSER_ROTATIONS.labels(reason=reason).inc()
+        if not close_ok:
+            self._mark_driver_recycle(old_driver_gen)
+            return True
+        return False
+
+    async def _drain_driver_if_idle(self) -> None:
+        """Close idle browsers concurrently and stop the shared driver once quiescent."""
+        if not self._is_driver_recycling or self._active > 0 or self._in_flight_launches > 0:
+            return
+        target_gen = self._driver_gen
+
+        async def _close_if_idle(slot: _BrowserSlot) -> bool:
+            async with slot.lock:
+                if slot.active > 0 or self._in_flight_launches > 0:
+                    return False
+                if slot.browser is not None and slot.driver_gen == target_gen:
+                    await self._close_slot_browser_locked(slot, expected_driver_gen=target_gen)
+                return True
+
+        results = await asyncio.gather(*(_close_if_idle(slot) for slot in self._pool))
+        if not all(results):
+            return
+        async with self._driver_lock:
+            if (
+                self._driver_gen == target_gen
+                and self._is_driver_recycling
+                and self._active == 0
+                and self._in_flight_launches == 0
+            ):
+                await self._stop_driver_locked()
+        self._update_pool_metrics()
+
+    async def _ensure_slot_browser_locked(self, slot: _BrowserSlot) -> tuple[Browser, int]:
         if self._stopping:
             raise RenderBusyError("renderer shutting down", budget="render_shutdown")
-        if self.browser is None or not self.browser.is_connected():
-            if self.browser is not None:
+        if self._is_driver_recycling:
+            raise RenderBusyError("browser recycling; retry shortly", budget="browser_recycling")
+        # Rotate an idle browser proactively if its max_age expired while unused.
+        expired_idle = False
+        if slot.browser is not None and slot.browser.is_connected() and slot.active <= 1:
+            _, max_age = self._slot_limits(slot)
+            if slot.started and time.monotonic() - slot.started >= max_age:
+                expired_idle = True
+        if slot.browser is None or not slot.browser.is_connected() or expired_idle:
+            if slot.browser is not None:
+                reason = "max_age" if expired_idle else "disconnected"
+                if expired_idle:
+                    slot.rotated_once = True
                 with suppress(Exception):
-                    BROWSER_ROTATIONS.labels(reason="disconnected").inc()
-            await self._close_browser_locked()
-            if self.playwright is None:
-                self.playwright = await async_playwright().start()
+                    BROWSER_ROTATIONS.labels(reason=reason).inc()
+            old_driver_gen = slot.driver_gen
+            close_ok = await self._close_slot_browser_locked(slot)
+            if not close_ok:
+                self._mark_driver_recycle(old_driver_gen)
+                raise RenderBusyError("browser recycling; retry shortly", budget="browser_recycling")
+            self._in_flight_launches += 1
+            launched_driver_gen: int | None = None
             try:
-                self.browser = await self.playwright.chromium.launch(headless=True)
-            except BaseException:
-                await self._stop_driver_locked()
+                driver, launched_driver_gen = await self._start_driver_owned()
+                if self._stopping or self._is_driver_recycling:
+                    raise RenderBusyError("browser recycling; retry shortly", budget="browser_recycling")
+                async with asyncio.timeout(15):
+                    browser = await driver.chromium.launch(headless=True)
+            except RenderBusyError:
                 raise
-            self.browser.on("disconnected", self._browser_disconnected)
-            self._started = time.monotonic()
+            except BaseException:
+                # Only recycle the driver generation that actually failed/timed out during launch.
+                if launched_driver_gen is not None:
+                    self._mark_driver_recycle(launched_driver_gen)
+                raise
+            finally:
+                self._in_flight_launches -= 1
+            # If the driver was recycled while launch was in flight, close and discard the orphan.
+            if self._stopping or self._driver_gen != launched_driver_gen or self._is_driver_recycling:
+                with suppress(Exception):
+                    async with asyncio.timeout(5):
+                        await browser.close()
+                raise RenderBusyError("browser recycling; retry shortly", budget="browser_recycling")
+            self._browser_gen_seq += 1
+            slot.browser = browser
+            slot.browser_gen = self._browser_gen_seq
+            slot.driver_gen = launched_driver_gen
+            slot.started = time.monotonic()
+            browser.on("disconnected", lambda b, s=slot: self._on_slot_disconnected(s, b))
             with suppress(Exception):
                 BROWSER_STARTS.inc()
-                BROWSER_CONNECTED.set(1)
+            self._update_pool_metrics()
+        return slot.browser, slot.browser_gen
+
+    def _slot_limits(self, slot: _BrowserSlot) -> tuple[int, float]:
+        max_renders = self.config.BROWSER_MAX_RENDERS if slot.rotated_once else slot.first_max_renders
+        max_age = self.config.BROWSER_MAX_AGE if slot.rotated_once else slot.first_max_age
+        return max_renders, max_age
+
+    def _select_slot(self) -> _BrowserSlot:
+        # No await here: selecting and reserving slot.active is atomic on the event loop.
+        if self._stopping:
+            raise RenderBusyError("renderer shutting down", budget="render_shutdown")
+        if self._is_driver_recycling:
+            raise RenderBusyError("browser recycling; retry shortly", budget="browser_recycling")
+        now = time.monotonic()
+        candidates = []
+        for slot in self._pool:
+            if slot.recycle_pending:
+                continue
+            max_renders, max_age = self._slot_limits(slot)
+            # Enforce the 2x hard cap only on busy slots (active > 0). Idle aged browsers
+            # stay selectable so _ensure_slot_browser_locked() rotates them cleanly instead
+            # of stranding an idle pool in permanent 429s.
+            if slot.active > 0 and (
+                slot.renders + slot.active >= max_renders * 2
+                or (slot.browser is not None and slot.started and now - slot.started >= max_age * 2)
+            ):
+                continue
+            candidates.append(slot)
+        if not candidates:
+            raise RenderBusyError("browser recycling; retry shortly", budget="browser_recycling")
+        # Spread concurrent load across browsers first, then prefer already-connected idle
+        # slots so low-traffic workers keep memory low until concurrency arrives.
+        slot = min(
+            candidates,
+            key=lambda s: (
+                s.active,
+                0 if (s.browser is not None and s.browser.is_connected()) else 1,
+                s.renders,
+                s.index,
+            ),
+        )
+        slot.active += 1
+        return slot
 
     async def start(self):
-        async with self._lock:
-            await self._ensure_browser_locked()
+        # Service pending driver recovery and bring up primary slot with one bounded retry
+        # so an idle monitor recovery after a failed close or launch never leaves a doomed driver.
+        primary = self._pool[0]
+        for attempt in range(2):
+            if self._is_driver_recycling:
+                await self._drain_driver_if_idle()
+                if self._is_driver_recycling:
+                    return
+            try:
+                async with primary.lock:
+                    if primary.recycle_pending or primary.active > 0:
+                        return
+                    await self._ensure_slot_browser_locked(primary)
+                return
+            except RenderBusyError:
+                if attempt == 0 and self._is_driver_recycling and self._active == 0:
+                    continue
+                raise
+            except BaseException:
+                if self._is_driver_recycling and self._active == 0:
+                    await self._drain_driver_if_idle()
+                raise
 
     async def terminate(self):
-        async with self._lock:
-            self._stopping = True
-            await self._close_browser_locked()
-            await self._stop_driver_locked()
+        self._stopping = True
+        self._update_pool_metrics()
+
+        async def _close_slot(slot: _BrowserSlot) -> None:
+            async with slot.lock:
+                await self._close_slot_browser_locked(slot)
+
+        try:
+            await asyncio.gather(*(_close_slot(slot) for slot in self._pool), return_exceptions=True)
+        finally:
+            async with self._driver_lock:
+                await complete_before_cancel(self._stop_driver_locked())
+            self._update_pool_metrics()
 
     def _validate_html(self, html):
         size = utf8_byte_length(html)
@@ -448,27 +813,99 @@ class Text2ImgRender:
                     budget="clip_extent", limit=self.config.RENDER_MAX_DIMENSION, **clip)
         return width, height, level
 
+    async def _capture_fast_png(self, context, page, options, viewport, clip_rect) -> bytes:
+        width, height, level = viewport
+        dpr = self.SCALE_FACTOR_MAP[level]
+        disable_animations = (options.animations if options.animations is not None else "disabled") == "disabled"
+        hide_caret = (options.caret if options.caret is not None else "hide") == "hide"
+        cdp = None
+        try:
+            clip_w = float(clip_rect["width"])
+            clip_h = float(clip_rect["height"])
+            if disable_animations or hide_caret:
+                post = await page.evaluate(
+                    _PREPARE_FAST_SCREENSHOT_SCRIPT,
+                    {
+                        "disableAnimations": disable_animations,
+                        "hideCaret": hide_caret,
+                        "jsEnabled": self.config.RENDER_JAVASCRIPT_ENABLED,
+                    },
+                )
+                # Intersect with post-preparation bounds so shrinking animations match Playwright
+                # while never exceeding the pre-validated pixel budget.
+                if isinstance(post, dict) and post.get("width") and post.get("height"):
+                    clip_w = min(clip_w, float(post["width"]))
+                    clip_h = min(clip_h, float(post["height"]))
+            cdp = await context.new_cdp_session(page)
+            if dpr != 1.0:
+                await cdp.send(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": width, "height": height, "deviceScaleFactor": dpr, "mobile": False},
+                )
+            if options.omit_background:
+                await cdp.send(
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    {"color": {"r": 0, "g": 0, "b": 0, "a": 0}},
+                )
+            params: dict = {
+                "format": "png",
+                "optimizeForSpeed": True,
+                "clip": {
+                    "x": float(clip_rect["x"]),
+                    "y": float(clip_rect["y"]),
+                    "width": clip_w,
+                    "height": clip_h,
+                    "scale": (1.0 / dpr) if options.scale == "css" else 1.0,
+                },
+                "captureBeyondViewport": True,
+            }
+            raw = await cdp.send("Page.captureScreenshot", params)
+            return base64.b64decode(raw["data"])
+        finally:
+            if cdp is not None:
+                async def _detach() -> None:
+                    with suppress(Exception):
+                        async with asyncio.timeout(2):
+                            await cdp.detach()
+
+                await complete_before_cancel(_detach())
+
     async def _capture(self, html, options, viewport):
         width, height, level = viewport
+        slot: _BrowserSlot | None = None
         context = None
-        registered = False
+        context_attempted = False
+        origin_browser_gen: int | None = None
         page_open = False
         try:
-            # All lifecycle mutations are serialized. A fresh context per render isolates
-            # cookies/storage and releases page, worker and decoded resource memory.
-            async with self._lock:
-                if self._recycle_pending:
+            # Reserve a pool slot atomically without holding a global lock across
+            # browser launch or context creation, allowing true multi-browser parallelism.
+            slot = self._select_slot()
+            async with slot.lock:
+                # Revalidate lifecycle state after acquiring slot.lock so a queued
+                # reservation never enters an already-draining slot.
+                if self._stopping:
+                    raise RenderBusyError("renderer shutting down", budget="render_shutdown")
+                if self._is_driver_recycling or slot.recycle_pending:
                     raise RenderBusyError("browser recycling; retry shortly", budget="browser_recycling")
-                await self._ensure_browser_locked()
-                self._active += 1
-                registered = True
-                context = await self.browser.new_context(
-                    viewport={"width": width, "height": height},
-                    device_scale_factor=self.SCALE_FACTOR_MAP[level],
-                    java_script_enabled=self.config.RENDER_JAVASCRIPT_ENABLED,
-                    service_workers="block",
-                    accept_downloads=False,
-                )
+                browser, origin_browser_gen = await self._ensure_slot_browser_locked(slot)
+                context_attempted = True
+                try:
+                    context = await browser.new_context(
+                        viewport={"width": width, "height": height},
+                        device_scale_factor=self.SCALE_FACTOR_MAP[level],
+                        java_script_enabled=self.config.RENDER_JAVASCRIPT_ENABLED,
+                        service_workers="block",
+                        accept_downloads=False,
+                    )
+                except BaseException:
+                    # Mark slot draining while still holding slot.lock so queued waiters
+                    # cannot slip in before asynchronous cleanup runs.
+                    if slot.browser_gen == origin_browser_gen:
+                        slot.recycle_pending = True
+                        slot.recycle_reason = slot.recycle_reason or "context_error"
+                        self._update_pool_metrics()
+                    raise
             requests = 0
             async def route_resource(route):
                 nonlocal requests
@@ -516,48 +953,146 @@ class Text2ImgRender:
                 # Freeze the checked rectangle so late layout growth cannot bypass
                 # the pixel budget between measurement and screenshot.
                 kwargs["clip"] = {"x": 0, "y": 0, **size}
-            result = await page.screenshot(**kwargs)
+            # Use CDP fast PNG only for single-frame, full-page unclipped PNGs (preserving exact
+            # Playwright clip-trimming, scroll-offset, and iframe animation semantics otherwise).
+            frames = getattr(page, "frames", ())
+            single_frame = not isinstance(frames, (list, tuple)) or len(frames) <= 1
+            use_fast_png = (
+                (options.type or "png") == "png"
+                and bool(options.full_page)
+                and not options.clip
+                and single_frame
+                and (
+                    options.encoding == "fast"
+                    or (options.encoding is None and self.config.RENDER_FAST_PNG)
+                )
+            )
+            if use_fast_png:
+                loop = asyncio.get_running_loop()
+                screenshot_deadline = loop.time() + (kwargs["timeout"] / 1000)
+                async with asyncio.timeout_at(screenshot_deadline):
+                    result = await self._capture_fast_png(
+                        context, page, options, viewport, kwargs["clip"]
+                    )
+                    if loop.time() > screenshot_deadline:
+                        raise TimeoutError("screenshot deadline exceeded")
+                    if len(result) > self.config.RENDER_MAX_IMAGE_BYTES:
+                        # Release oversized fast PNG before capturing standard fallback within
+                        # the same shared screenshot deadline.
+                        result = b""
+                        remaining_ms = (screenshot_deadline - loop.time()) * 1000
+                        if remaining_ms <= 0:
+                            raise TimeoutError("screenshot deadline exceeded")
+                        kwargs["timeout"] = remaining_ms
+                        result = await page.screenshot(**kwargs)
+                        if loop.time() > screenshot_deadline:
+                            raise TimeoutError("screenshot deadline exceeded")
+            else:
+                result = await page.screenshot(**kwargs)
             if len(result) > self.config.RENDER_MAX_IMAGE_BYTES:
                 raise RenderLimitError("encoded image exceeds configured byte limit",
                     budget="image_bytes", actual=len(result), limit=self.config.RENDER_MAX_IMAGE_BYTES)
             return result
         finally:
             try:
-                await complete_before_cancel(self._release_context(context, registered))
+                if slot is not None:
+                    await complete_before_cancel(
+                        self._release_context(slot, context, context_attempted, origin_browser_gen)
+                    )
             finally:
                 if page_open:
                     with suppress(Exception):
                         RENDER_ACTIVE_PAGES.dec()
 
-    async def _release_context(self, context, registered):
-        if registered and context is None:
-            # Context creation can fail after the browser allocated it.
-            self._recycle_pending = True
-            self._recycle_reason = self._recycle_reason or "context_error"
+    async def _release_context(
+        self,
+        slot: _BrowserSlot,
+        context,
+        context_attempted: bool,
+        origin_browser_gen: int | None,
+    ):
+        if not context_attempted and context is None:
+            # Reservation never touched the browser; decrement atomically without waiting
+            # on a potentially blocked launch/new_context holding slot.lock.
+            slot.active -= 1
+            self._update_pool_metrics()
+            if slot.active == 0 and slot.recycle_pending:
+                driver_needs_drain = False
+                async with slot.lock:
+                    driver_needs_drain = await self._close_draining_slot_locked(slot)
+                if driver_needs_drain or self._is_driver_recycling:
+                    await self._drain_driver_if_idle()
+            elif self._is_driver_recycling and self._active == 0:
+                await self._drain_driver_if_idle()
+            return
+        context_failed = context_attempted and context is None
+        close_cancelled = False
         if context is not None:
             try:
-                await asyncio.wait_for(context.close(), 5)
+                async with asyncio.timeout(5):
+                    await context.close()
+            except asyncio.CancelledError:
+                context_failed = True
+                close_cancelled = True
+                raise
             except Exception as exc:
-                self._recycle_pending = True
-                self._recycle_reason = self._recycle_reason or "context_error"
-                logger.warning("Context cleanup failed: {}", exc)
-        if registered:
-            async with self._lock:
-                self._active -= 1
-                self._renders += 1
-                if self._renders >= self.config.BROWSER_MAX_RENDERS:
-                    self._recycle_pending = True
-                    self._recycle_reason = self._recycle_reason or "max_renders"
-                elif time.monotonic() - self._started >= self.config.BROWSER_MAX_AGE:
-                    self._recycle_pending = True
-                    self._recycle_reason = self._recycle_reason or "max_age"
-                # Once rotation is due, reject new acquisitions until active
-                # renders drain; no ongoing screenshot is killed by rotation.
-                if self._active == 0 and self._recycle_pending:
-                    reason = self._recycle_reason or "other"
-                    await self._close_browser_locked()
-                    with suppress(Exception):
-                        BROWSER_ROTATIONS.labels(reason=reason).inc()
+                context_failed = True
+                logger.warning("Context cleanup failed on slot {}: {}", slot.index, exc)
+            finally:
+                if close_cancelled:
+                    # Ensure reservation accounting still runs even if cleanup itself was cancelled.
+                    await self._finalize_slot_release(slot, context_failed, context_attempted, origin_browser_gen)
+        await self._finalize_slot_release(slot, context_failed, context_attempted, origin_browser_gen)
+
+    async def _finalize_slot_release(
+        self,
+        slot: _BrowserSlot,
+        context_failed: bool,
+        context_attempted: bool,
+        origin_browser_gen: int | None,
+    ) -> None:
+        # Update reservation and rotation accounting atomically on the event loop BEFORE
+        # taking slot.lock so a slow monitor launch or sibling new_context can never stall
+        # shielded request release.
+        slot.active -= 1
+        same_gen = (
+            origin_browser_gen is not None
+            and slot.browser is not None
+            and slot.browser_gen == origin_browser_gen
+        )
+        if same_gen:
+            if context_failed:
+                slot.recycle_pending = True
+                slot.recycle_reason = slot.recycle_reason or "context_error"
+            if context_attempted:
+                slot.renders += 1
+            max_renders, max_age = self._slot_limits(slot)
+            due_reason: str | None = None
+            if slot.renders >= max_renders:
+                due_reason = "max_renders"
+            elif slot.started and time.monotonic() - slot.started >= max_age:
+                due_reason = "max_age"
+            if due_reason is not None and not slot.recycle_pending:
+                # Best-effort staggering: defer planned rotation if another pool slot
+                # is already draining, bounded by a 2x count/age hard cap.
+                sibling_draining = len(self._pool) > 1 and any(
+                    s is not slot and s.recycle_pending for s in self._pool
+                )
+                hard_cap = (
+                    slot.renders + slot.active >= max_renders * 2
+                    or (slot.started and time.monotonic() - slot.started >= max_age * 2)
+                )
+                if not sibling_draining or hard_cap:
+                    slot.recycle_pending = True
+                    slot.recycle_reason = slot.recycle_reason or due_reason
+        # Refresh gauges immediately before any awaited browser close.
+        self._update_pool_metrics()
+        driver_needs_drain = False
+        if slot.active == 0 and slot.recycle_pending:
+            async with slot.lock:
+                driver_needs_drain = await self._close_draining_slot_locked(slot)
+        if driver_needs_drain or self._is_driver_recycling:
+            await self._drain_driver_if_idle()
 
     async def html2pic_bytes(self, html_content: str, screenshot_options: ScreenshotOptions) -> bytes:
         level = screenshot_options.device_scale_factor_level or "normal"
@@ -616,7 +1151,7 @@ class Text2ImgRender:
 
     def _screenshot_kwargs(self, opts: ScreenshotOptions) -> dict:
         kwargs = opts.model_dump(exclude_none=True)
-        for name in ("viewport_width", "viewport_height", "device_scale_factor_level"):
+        for name in ("viewport_width", "viewport_height", "device_scale_factor_level", "encoding"):
             kwargs.pop(name, None)
         if opts.type != "jpeg":
             kwargs.pop("quality", None)

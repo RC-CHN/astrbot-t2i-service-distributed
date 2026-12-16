@@ -177,8 +177,14 @@ spec:
           env:
             - name: RENDER_CONCURRENCY
               value: "2"
+            - name: RENDER_BROWSER_COUNT
+              value: "2"
             - name: RENDER_QUEUE_SIZE
               value: "4"
+            - name: PERSIST_BINARY_IMAGES
+              value: "false"
+            - name: RENDER_FAST_PNG
+              value: "false"
             - name: S3_ENDPOINT_URL
               # Use the full internal DNS name for cross-namespace communication
               value: "http://minio-service.astr-t2i-distributed:9000"

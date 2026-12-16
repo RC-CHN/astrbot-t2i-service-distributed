@@ -303,6 +303,8 @@ async def text2img(request: GenerateRequest):
         # The HTTP path stays in memory for both response modes, so a client
         # disconnect cannot strand a temporary image file before background cleanup.
         image_bytes = await render.html2pic_bytes(html_str, options)
+        if not is_json_return and not settings.PERSIST_BINARY_IMAGES:
+            return Response(content=image_bytes, media_type=media_type)
         object_key, _ = generate_data_path(suffix=suffix, namespace="rendered")
         object_key = object_key.replace("\\", "/")
         persisted = await _persist_image(object_key, image_bytes, media_type)

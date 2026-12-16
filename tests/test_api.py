@@ -192,12 +192,29 @@ def test_json_does_not_return_id_when_durable_storage_fails(client, mock_storage
     assert "id" not in response.json()["data"]
 
 
-def test_binary_response_never_creates_temporary_file(client, mock_render):
-    response = client.post("/text2img/generate", json={"html": "hi"})
+def test_binary_response_never_creates_temporary_file(client, mock_render, mock_storage, mock_cache):
+    from t2i_service.config import settings
+
+    with patch.object(settings, "PERSIST_BINARY_IMAGES", False):
+        response = client.post("/text2img/generate", json={"html": "hi"})
     assert response.status_code == 200
     assert response.content.startswith(b"\x89PNG")
     assert response.headers["content-type"] == "image/png"
     mock_render.html2pic_file.assert_not_called()
+    # By default PERSIST_BINARY_IMAGES=False skips unreturned Redis/S3 writes.
+    mock_cache.set.assert_not_awaited()
+    mock_storage.aio_put_bytes.assert_not_awaited()
+
+
+def test_binary_response_persists_when_enabled(client, mock_render, mock_storage, mock_cache):
+    from t2i_service.config import settings
+
+    with patch.object(settings, "PERSIST_BINARY_IMAGES", True):
+        response = client.post("/text2img/generate", json={"html": "hi", "json": False})
+    assert response.status_code == 200
+    assert response.content.startswith(b"\x89PNG")
+    mock_cache.set.assert_awaited_once()
+    mock_storage.aio_put_bytes.assert_awaited_once()
 
 
 def test_health_is_live_even_without_dependencies(client, mock_render, mock_storage, mock_cache):

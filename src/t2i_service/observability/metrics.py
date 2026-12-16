@@ -119,7 +119,22 @@ RENDER_VIEWPORT_PIXELS = _metric(
 BROWSER_CONNECTED = _metric(
     Gauge,
     "t2i_browser_connected",
-    "Whether the managed Chromium browser is connected (1 or 0).",
+    "Whether at least one managed Chromium browser is connected (1 or 0).",
+)
+BROWSER_POOL_SIZE = _metric(
+    Gauge,
+    "t2i_browser_pool_size",
+    "Configured Chromium browser pool slots for this worker.",
+)
+BROWSER_POOL_READY = _metric(
+    Gauge,
+    "t2i_browser_pool_ready",
+    "Connected Chromium browsers currently accepting work.",
+)
+BROWSER_POOL_DRAINING = _metric(
+    Gauge,
+    "t2i_browser_pool_draining",
+    "Chromium browsers currently draining for rotation.",
 )
 BROWSER_STARTS = _metric(
     Counter,
