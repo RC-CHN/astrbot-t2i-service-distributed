@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     RENDER_ASSET_CACHE_TTL: float = Field(default=7200.0, gt=0)
     RENDER_ASSET_CACHE_FETCH_TIMEOUT: float = Field(default=3.0, gt=0)
     RENDER_ASSET_CACHE_MAX_CONCURRENT: int = Field(default=8, ge=1, le=64)
+    RENDER_ASSET_CACHE_ALLOW_CIDRS: str = ""
     RENDER_SCREENSHOT_TIMEOUT_MS: int = Field(default=10000, gt=0)
     RENDER_MAX_HTML_BYTES: int = Field(default=33554432, gt=0)
     RENDER_MAX_REQUEST_BYTES: int = Field(default=41943040, gt=0)

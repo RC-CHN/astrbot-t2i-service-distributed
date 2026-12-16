@@ -87,15 +87,34 @@ class _BlockedAddressError(Exception):
     """The target is not a public address."""
 
 
-def _check_public_address(address: str) -> None:
+_Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_allow_cidrs(raw: str) -> tuple[_Network, ...]:
+    networks: list[_Network] = []
+    for item in raw.split(","):
+        cidr = item.strip()
+        if not cidr:
+            continue
+        networks.append(ipaddress.ip_network(cidr, strict=False))
+    return tuple(networks)
+
+
+def _check_public_address(address: str, allow_networks: tuple[_Network, ...] = ()) -> None:
     try:
         ip = ipaddress.ip_address(address)
     except ValueError as exc:
         raise _BlockedAddressError(address) from exc
     if isinstance(ip, ipaddress.IPv6Address):
-        if not ip.is_global or ip.is_site_local:
-            raise _BlockedAddressError(address)
-        ip = ip.ipv4_mapped or ip
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        else:
+            if any(ip in net for net in allow_networks):
+                return
+            if not ip.is_global or ip.is_site_local:
+                raise _BlockedAddressError(address)
+    if any(ip in net for net in allow_networks):
+        return
     if not ip.is_global or ip.is_multicast or ip.is_reserved:
         raise _BlockedAddressError(address)
 
@@ -120,17 +139,9 @@ async def _anonymous_request(
 
 
 class _PublicResolver(AbstractResolver):
-    def __init__(self) -> None:
+    def __init__(self, allow_networks: tuple[_Network, ...] = ()) -> None:
         self._resolver = aiohttp.DefaultResolver()
-
-    def may_handle(
-        self, url: str, method: str, resource_type: str, has_post_data: bool = False
-    ) -> bool:
-        if method != "GET" or has_post_data or resource_type not in _RESOURCE_TYPES:
-            return False
-        if self._bundled is not None and self._bundled.get(url) is not None:
-            return True
-        return self._allowed_host(url) is not None
+        self._allow_networks = allow_networks
 
     async def resolve(
         self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_INET
@@ -138,7 +149,7 @@ class _PublicResolver(AbstractResolver):
         records = await self._resolver.resolve(host, port, family)
         if (host, port) != _proxy_endpoint.get():
             for record in records:
-                _check_public_address(record["host"])
+                _check_public_address(record["host"], self._allow_networks)
         return records
 
     async def close(self) -> None:
@@ -220,6 +231,7 @@ class PublicAssetResolver:
             and config.RENDER_ASSET_CACHE_MAX_ENTRIES
         ):
             self._hosts.clear()
+        self._allow_networks = _parse_allow_cidrs(config.RENDER_ASSET_CACHE_ALLOW_CIDRS)
         self._cache: OrderedDict[str, CachedAsset] = OrderedDict()
         self._bytes = 0
         self._inflight: dict[str, asyncio.Task[AssetResolution]] = {}
@@ -288,7 +300,7 @@ class PublicAssetResolver:
         # TCPConnector skips its DNS resolver for numeric hosts.
         if is_ip_address(host):
             try:
-                _check_public_address(host)
+                _check_public_address(host, self._allow_networks)
             except _BlockedAddressError:
                 return _error()
 
@@ -319,7 +331,7 @@ class PublicAssetResolver:
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None:
-            self._resolver = _PublicResolver()
+            self._resolver = _PublicResolver(self._allow_networks)
             connector = aiohttp.TCPConnector(
                 resolver=self._resolver,
                 # Never reuse a proxy's exempt DNS result for a direct request.

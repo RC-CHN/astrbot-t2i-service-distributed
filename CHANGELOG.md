@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.4.1 — 2026-12-16
+
+### 修复与增强
+
+- **透明代理 Fake-IP 网段适配**：新增可选环境变量 `RENDER_ASSET_CACHE_ALLOW_CIDRS`（默认为空，保持严格公网 IP 校验）；当集群出网走透明代理 fake-IP（如 Clash/Mihomo/sing-box `198.18.0.0/15`）时，可显式配置 `RENDER_ASSET_CACHE_ALLOW_CIDRS=198.18.0.0/15` 让 Layer 2 公共 CDN LRU 缓存正常命中（同时继续拦截 `127.0.0.1`、集群内网 RFC1918 与云元数据 `169.254.169.254`），并清理了 `_PublicResolver` 上误插入的冗余方法。
+
+镜像：`ghcr.io/rc-chn/astrbot-t2i-service-distributed:0.4.1`。
+
 ## v0.4.0 — 2026-12-16
 
 ### 新特性与性能优化

@@ -70,6 +70,7 @@ html 转 img
 | `RENDER_ASSET_CACHE_MAX_BYTES` / `RENDER_ASSET_CACHE_MAX_ITEM_BYTES` | `67108864` / `4194304` | LRU 缓存总字节上限（64 MiB）与单项解码后字节上限（4 MiB） |
 | `RENDER_ASSET_CACHE_MAX_ENTRIES` / `RENDER_ASSET_CACHE_TTL` | `1024` / `7200` | LRU 最大条目数与单条缓存最长秒数 |
 | `RENDER_ASSET_CACHE_FETCH_TIMEOUT` / `RENDER_ASSET_CACHE_MAX_CONCURRENT` | `3` / `8` | 缓存未命中时单次上游拉取超时秒数与全局并发拉取上限 |
+| `RENDER_ASSET_CACHE_ALLOW_CIDRS` | `""` | 可选放行进入 LRU 直连拉取的非公网网段（逗号分隔 CIDR，如透明代理 fake-IP 网段 `198.18.0.0/15`；默认空即严格仅允许公网 IP） |
 | `RENDER_SCREENSHOT_TIMEOUT_MS` | `10000` | 截图阶段上限；客户端不能用 0 关闭服务端超时 |
 | `RENDER_MAX_HTML_BYTES` | `33554432` | HTML/模板输出 UTF-8 字节上限，允许内嵌字体/图片 |
 | `RENDER_MAX_REQUEST_BYTES` | `41943040` | JSON 请求体上限，含模板数据和转义开销 |
@@ -102,4 +103,4 @@ Docker 镜像锁定 Python 摘要与 `uv.lock` 导出的依赖，以 UID/GID 100
 
 测试：`uv run --frozen pytest tests -q`。安装锁定浏览器后，运行 `RUN_BROWSER_TESTS=1 uv run --frozen pytest tests -q` 可额外验证真实 Chromium 长图、DPR、资源挂起、并发过载和浏览器恢复。
 
-版本变更与升级说明见 [CHANGELOG](CHANGELOG.md)。正式版本镜像为 `ghcr.io/rc-chn/astrbot-t2i-service-distributed:0.4.0`。
+版本变更与升级说明见 [CHANGELOG](CHANGELOG.md)。正式版本镜像为 `ghcr.io/rc-chn/astrbot-t2i-service-distributed:0.4.1`。

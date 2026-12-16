@@ -654,3 +654,43 @@ def test_route_skips_all_headers_for_ineligible_and_suppresses_closed_page():
                 await render.terminate()
 
     asyncio.run(scenario())
+
+
+def test_allow_cidrs_permits_transparent_fake_ip_while_blocking_other_private_ips(monkeypatch):
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setenv("NO_PROXY", "*")
+
+    async def scenario():
+        # Default rejects RFC 2544 benchmark / fake-IP range (198.18.0.0/15).
+        strict = PublicAssetResolver(Settings(_env_file=None))
+        try:
+            with patch.object(
+                aiohttp.DefaultResolver, "resolve", return_value=[{"host": "198.18.0.13"}]
+            ):
+                assert (await resolve(strict)).action == "abort"
+        finally:
+            await strict.close()
+
+        # Opt-in CIDR allows 198.18.0.0/15 (and IPv4-mapped ::ffff:198.18.0.13) while still
+        # blocking loopback, RFC1918 cluster IPs, and cloud metadata.
+        proxy_net = PublicAssetResolver(
+            Settings(_env_file=None, RENDER_ASSET_CACHE_ALLOW_CIDRS="198.18.0.0/15")
+        )
+        resolver = assets._PublicResolver(proxy_net._allow_networks)
+        try:
+            for allowed in ("198.18.0.13", "::ffff:198.18.0.13"):
+                with patch.object(
+                    aiohttp.DefaultResolver, "resolve", return_value=[{"host": allowed}]
+                ):
+                    assert await resolver.resolve("cdn.jsdelivr.net", 443) == [{"host": allowed}]
+            for blocked in ("127.0.0.1", "10.42.1.131", "192.168.44.201", "169.254.169.254"):
+                with patch.object(
+                    aiohttp.DefaultResolver, "resolve", return_value=[{"host": blocked}]
+                ):
+                    with pytest.raises(assets._BlockedAddressError):
+                        await resolver.resolve("cdn.jsdelivr.net", 443)
+        finally:
+            await resolver.close()
+            await proxy_net.close()
+
+    asyncio.run(scenario())
