@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import time
 from collections import defaultdict
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import Literal
 
 from prometheus_client import REGISTRY, Counter, Gauge, Histogram
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
@@ -78,6 +81,27 @@ RENDER_DURATION = _metric(
     "Screenshot render duration in seconds.",
     ("result", "scale"),
     buckets=(0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 13, 21, 34, 55, 90),
+)
+RENDER_STAGE_DURATION = _metric(
+    Histogram,
+    "t2i_stage_duration_seconds",
+    "Time spent in each stage of image generation.",
+    ("stage",),
+    buckets=(0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30),
+)
+ASSET_CACHE_REQUESTS = _metric(
+    Counter,
+    "t2i_asset_cache_requests_total",
+    "Static asset lookups by cache tier and outcome.",
+    ("tier", "result"),
+)
+ASSET_CACHE_BYTES = _metric(Gauge, "t2i_asset_cache_bytes", "Body bytes in the asset LRU.")
+ASSET_CACHE_ENTRIES = _metric(Gauge, "t2i_asset_cache_entries", "Entries in the asset LRU.")
+TEMPLATE_CACHE_REQUESTS = _metric(
+    Counter,
+    "t2i_template_cache_requests_total",
+    "Compiled template cache lookups.",
+    ("result",),
 )
 RENDER_IN_PROGRESS = _metric(
     Gauge,
@@ -167,6 +191,51 @@ CACHE_OPERATIONS = _metric(
     "Redis image cache operations.",
     ("operation", "result"),
 )
+
+
+Stage = Literal[
+    "body_read", "template", "context_create", "set_content", "asset_wait", "screenshot",
+    "redis_set", "s3_put",
+]
+
+
+def record_stage_duration(stage: Stage, duration: float) -> None:
+    if METRICS_ENABLED:
+        with suppress(Exception):
+            RENDER_STAGE_DURATION.labels(stage=stage).observe(duration)
+
+
+@contextmanager
+def measure_stage(stage: Stage) -> Iterator[None]:
+    if not METRICS_ENABLED:
+        yield
+        return
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        record_stage_duration(stage, time.perf_counter() - started)
+
+
+def record_asset_cache(
+    tier: Literal["bundled", "lru"], result: Literal["hit", "miss", "bypass", "error"]
+) -> None:
+    if METRICS_ENABLED:
+        with suppress(Exception):
+            ASSET_CACHE_REQUESTS.labels(tier=tier, result=result).inc()
+
+
+def record_asset_cache_size(size: int, entries: int) -> None:
+    if METRICS_ENABLED:
+        with suppress(Exception):
+            ASSET_CACHE_BYTES.set(size)
+            ASSET_CACHE_ENTRIES.set(entries)
+
+
+def record_template_cache(result: Literal["hit", "miss", "bypass"]) -> None:
+    if METRICS_ENABLED:
+        with suppress(Exception):
+            TEMPLATE_CACHE_REQUESTS.labels(result=result).inc()
 
 
 def record_storage_operation(operation: str, result: str, duration: float) -> None:

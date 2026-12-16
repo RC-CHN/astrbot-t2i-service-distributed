@@ -64,6 +64,12 @@ html 转 img
 | `RENDER_QUEUE_TIMEOUT` | `10` | 等待渲染槽位秒数 |
 | `RENDER_TIMEOUT` | `30` | 渲染总时限秒数，不包括排队、存储和异常时最多 15 秒清理 |
 | `RENDER_ASSET_TIMEOUT_MS` | `5000` | 页面资源、字体和图片等待预算；超时截取已有内容 |
+| `RENDER_BUNDLED_ASSETS_ENABLED` | `true` | 是否启用内置固定公开静态资源包（Marked、KaTeX 及字体、Outfit 字体、MiSans CSS 等，SHA-384 校验） |
+| `RENDER_ASSET_CACHE_ENABLED` | `true` | 是否启用每 worker 公共 CDN 子资源有界内存 LRU 缓存 |
+| `RENDER_ASSET_CACHE_HOSTS` | 常见公共 CDN 白名单 | 允许进入 LRU 缓存的 HTTPS 域名列表（逗号分隔；设为 `*` 允许所有公网 HTTPS，空串关闭运行时缓存） |
+| `RENDER_ASSET_CACHE_MAX_BYTES` / `RENDER_ASSET_CACHE_MAX_ITEM_BYTES` | `67108864` / `4194304` | LRU 缓存总字节上限（64 MiB）与单项解码后字节上限（4 MiB） |
+| `RENDER_ASSET_CACHE_MAX_ENTRIES` / `RENDER_ASSET_CACHE_TTL` | `1024` / `7200` | LRU 最大条目数与单条缓存最长秒数 |
+| `RENDER_ASSET_CACHE_FETCH_TIMEOUT` / `RENDER_ASSET_CACHE_MAX_CONCURRENT` | `3` / `8` | 缓存未命中时单次上游拉取超时秒数与全局并发拉取上限 |
 | `RENDER_SCREENSHOT_TIMEOUT_MS` | `10000` | 截图阶段上限；客户端不能用 0 关闭服务端超时 |
 | `RENDER_MAX_HTML_BYTES` | `33554432` | HTML/模板输出 UTF-8 字节上限，允许内嵌字体/图片 |
 | `RENDER_MAX_REQUEST_BYTES` | `41943040` | JSON 请求体上限，含模板数据和转义开销 |
@@ -96,4 +102,4 @@ Docker 镜像锁定 Python 摘要与 `uv.lock` 导出的依赖，以 UID/GID 100
 
 测试：`uv run --frozen pytest tests -q`。安装锁定浏览器后，运行 `RUN_BROWSER_TESTS=1 uv run --frozen pytest tests -q` 可额外验证真实 Chromium 长图、DPR、资源挂起、并发过载和浏览器恢复。
 
-版本变更与升级说明见 [CHANGELOG](CHANGELOG.md)。正式版本镜像为 `ghcr.io/rc-chn/astrbot-t2i-service-distributed:0.3.0`。
+版本变更与升级说明见 [CHANGELOG](CHANGELOG.md)。正式版本镜像为 `ghcr.io/rc-chn/astrbot-t2i-service-distributed:0.4.0`。

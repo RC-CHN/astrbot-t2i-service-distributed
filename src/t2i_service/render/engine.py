@@ -13,7 +13,7 @@ from typing import Literal
 
 from jinja2.sandbox import SandboxedEnvironment
 from loguru import logger
-from playwright.async_api import Browser, Playwright, async_playwright
+from playwright.async_api import Browser, Error as PlaywrightError, Playwright, async_playwright
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
@@ -35,7 +35,10 @@ from ..observability.metrics import (
     RENDER_QUEUE_WAITING,
     RENDER_REQUESTS,
     RENDER_VIEWPORT_PIXELS,
+    measure_stage,
+    record_template_cache,
 )
+from .assets import PublicAssetResolver
 
 
 _JINJA_ENV = SandboxedEnvironment()
@@ -183,11 +186,8 @@ def _get_cached_template(template: str):
     return None
 
 
-def _store_cached_template(template: str, compiled) -> None:
+def _store_cached_template(template: str, compiled, retained: int) -> None:
     global _TEMPLATE_CACHE_BYTES
-    retained = _template_retained_bytes(template, compiled)
-    if retained > _TEMPLATE_CACHE_MAX_ITEM_BYTES or retained > _TEMPLATE_CACHE_MAX_BYTES:
-        return
     with _TEMPLATE_CACHE_LOCK:
         if template in _TEMPLATE_CACHE:
             _TEMPLATE_CACHE.move_to_end(template)
@@ -305,6 +305,7 @@ class Text2ImgRender:
 
     def __init__(self, config=None):
         self.config = config or settings
+        self.asset_resolver = PublicAssetResolver(self.config)
         self.playwright: Playwright | None = None
         self._driver_lock = asyncio.Lock()
         self._driver_gen = 0
@@ -702,9 +703,12 @@ class Text2ImgRender:
         try:
             await asyncio.gather(*(_close_slot(slot) for slot in self._pool), return_exceptions=True)
         finally:
-            async with self._driver_lock:
-                await complete_before_cancel(self._stop_driver_locked())
-            self._update_pool_metrics()
+            try:
+                async with self._driver_lock:
+                    await complete_before_cancel(self._stop_driver_locked())
+                self._update_pool_metrics()
+            finally:
+                await complete_before_cancel(self.asset_resolver.close())
 
     def _validate_html(self, html):
         size = utf8_byte_length(html)
@@ -716,9 +720,17 @@ class Text2ImgRender:
     def render_template(self, template: str, data: dict) -> str:
         self._validate_html(template)
         compiled = _get_cached_template(template)
-        cache_hit = compiled is not None
-        if not cache_hit:
+        retained = 0
+        if compiled is not None:
+            record_template_cache("hit")
+        else:
             compiled = _JINJA_ENV.from_string(template)
+            retained = _template_retained_bytes(template, compiled)
+            if retained > min(_TEMPLATE_CACHE_MAX_ITEM_BYTES, _TEMPLATE_CACHE_MAX_BYTES):
+                retained = 0
+                record_template_cache("bypass")
+            else:
+                record_template_cache("miss")
         # Stream output so repeated template blocks cannot build an unbounded result.
         chunks, size = [], 0
         for chunk in compiled.generate(data):
@@ -728,8 +740,8 @@ class Text2ImgRender:
                     budget="template_bytes", actual=size, limit=self.config.RENDER_MAX_HTML_BYTES)
             chunks.append(chunk)
         # Only retain templates that completed rendering within budget and sandbox rules.
-        if not cache_hit:
-            _store_cached_template(template, compiled)
+        if retained:
+            _store_cached_template(template, compiled, retained)
         return "".join(chunks)
 
     async def from_jinja_template(self, template: str, data: dict) -> tuple[str, str]:
@@ -871,6 +883,8 @@ class Text2ImgRender:
                 await complete_before_cancel(_detach())
 
     async def _capture(self, html, options, viewport):
+        loop = asyncio.get_running_loop()
+        render_deadline = loop.time() + self.config.RENDER_TIMEOUT
         width, height, level = viewport
         slot: _BrowserSlot | None = None
         context = None
@@ -891,13 +905,14 @@ class Text2ImgRender:
                 browser, origin_browser_gen = await self._ensure_slot_browser_locked(slot)
                 context_attempted = True
                 try:
-                    context = await browser.new_context(
-                        viewport={"width": width, "height": height},
-                        device_scale_factor=self.SCALE_FACTOR_MAP[level],
-                        java_script_enabled=self.config.RENDER_JAVASCRIPT_ENABLED,
-                        service_workers="block",
-                        accept_downloads=False,
-                    )
+                    with measure_stage("context_create"):
+                        context = await browser.new_context(
+                            viewport={"width": width, "height": height},
+                            device_scale_factor=self.SCALE_FACTOR_MAP[level],
+                            java_script_enabled=self.config.RENDER_JAVASCRIPT_ENABLED,
+                            service_workers="block",
+                            accept_downloads=False,
+                        )
                 except BaseException:
                     # Mark slot draining while still holding slot.lock so queued waiters
                     # cannot slip in before asynchronous cleanup runs.
@@ -907,18 +922,43 @@ class Text2ImgRender:
                         self._update_pool_metrics()
                     raise
             requests = 0
+
             async def route_resource(route):
                 nonlocal requests
                 requests += 1
-                # Keep fonts, CSS, scripts, and images for existing templates; prevent
-                # extra documents/media and unbounded request fan-out.
-                if (requests > self.config.RENDER_MAX_RESOURCE_REQUESTS
-                        or route.request.resource_type in {"media", "websocket"}
-                        or route.request.is_navigation_request()
-                        or not route.request.url.startswith(("http://", "https://"))):
-                    await route.abort()
-                else:
-                    await route.continue_()
+                request = route.request
+                with suppress(PlaywrightError):
+                    # Keep fonts, CSS, scripts, and images for existing templates; prevent
+                    # extra documents/media and unbounded request fan-out.
+                    if (requests > self.config.RENDER_MAX_RESOURCE_REQUESTS
+                            or request.resource_type in {"media", "websocket"}
+                            or request.is_navigation_request()
+                            or not request.url.startswith(("http://", "https://"))):
+                        await route.abort()
+                        return
+                    has_post_data = request.method == "GET" and request.post_data_buffer is not None
+                    if not self.asset_resolver.may_handle(
+                        request.url, request.method, request.resource_type, has_post_data
+                    ):
+                        await route.continue_()
+                        return
+                    # The abbreviated request.headers omits cookies.
+                    resolution = await self.asset_resolver.resolve(
+                        request.url, request.method, request.resource_type, await request.all_headers(),
+                        has_post_data=has_post_data,
+                        timeout_budget=render_deadline - loop.time(),
+                    )
+                    if resolution.action == "fulfill":
+                        asset = resolution.asset
+                        assert asset is not None
+                        await route.fulfill(
+                            status=200, body=asset.body, content_type=asset.content_type, headers=asset.headers
+                        )
+                    elif resolution.action == "abort":
+                        await route.abort()
+                    else:
+                        await route.continue_()
+
             await context.route("**/*", route_resource)
             page = await context.new_page()
             page_open = True
@@ -927,21 +967,25 @@ class Text2ImgRender:
             # DOM readiness is independent of analytics/polling connections. Wait for
             # load, fonts, and images up to one bounded budget, then measure in the
             # same IPC roundtrip so static pages avoid redundant waits.
-            await page.set_content(html, wait_until="domcontentloaded", timeout=self.config.RENDER_TIMEOUT * 1000)
-            budget_ms = self.config.RENDER_ASSET_TIMEOUT_MS
-            if budget_ms <= 0:
-                layout = await page.evaluate(_STOP_AND_MEASURE_SCRIPT, True)
-            elif self.config.RENDER_JAVASCRIPT_ENABLED:
-                layout = await page.evaluate(_WAIT_AND_MEASURE_SCRIPT, budget_ms)
-            else:
-                # Chromium pauses DOM timers when java_script_enabled=False, so rely on
-                # Playwright's driver-side timeout for load, fonts, and images.
-                assets_ready = True
-                try:
-                    await page.wait_for_function(_ASSETS_READY_PREDICATE, timeout=budget_ms)
-                except PlaywrightTimeout:
-                    assets_ready = False
-                layout = await page.evaluate(_STOP_AND_MEASURE_SCRIPT, not assets_ready)
+            with measure_stage("set_content"):
+                await page.set_content(
+                    html, wait_until="domcontentloaded", timeout=self.config.RENDER_TIMEOUT * 1000
+                )
+            with measure_stage("asset_wait"):
+                budget_ms = self.config.RENDER_ASSET_TIMEOUT_MS
+                if budget_ms <= 0:
+                    layout = await page.evaluate(_STOP_AND_MEASURE_SCRIPT, True)
+                elif self.config.RENDER_JAVASCRIPT_ENABLED:
+                    layout = await page.evaluate(_WAIT_AND_MEASURE_SCRIPT, budget_ms)
+                else:
+                    # Chromium pauses DOM timers when java_script_enabled=False, so rely on
+                    # Playwright's driver-side timeout for load, fonts, and images.
+                    assets_ready = True
+                    try:
+                        await page.wait_for_function(_ASSETS_READY_PREDICATE, timeout=budget_ms)
+                    except PlaywrightTimeout:
+                        assets_ready = False
+                    layout = await page.evaluate(_STOP_AND_MEASURE_SCRIPT, not assets_ready)
             if not layout["ready"]:
                 logger.warning("Asset deadline reached; rendering available content")
             size = {"width": layout["width"], "height": layout["height"]}
@@ -967,28 +1011,28 @@ class Text2ImgRender:
                     or (options.encoding is None and self.config.RENDER_FAST_PNG)
                 )
             )
-            if use_fast_png:
-                loop = asyncio.get_running_loop()
-                screenshot_deadline = loop.time() + (kwargs["timeout"] / 1000)
-                async with asyncio.timeout_at(screenshot_deadline):
-                    result = await self._capture_fast_png(
-                        context, page, options, viewport, kwargs["clip"]
-                    )
-                    if loop.time() > screenshot_deadline:
-                        raise TimeoutError("screenshot deadline exceeded")
-                    if len(result) > self.config.RENDER_MAX_IMAGE_BYTES:
-                        # Release oversized fast PNG before capturing standard fallback within
-                        # the same shared screenshot deadline.
-                        result = b""
-                        remaining_ms = (screenshot_deadline - loop.time()) * 1000
-                        if remaining_ms <= 0:
-                            raise TimeoutError("screenshot deadline exceeded")
-                        kwargs["timeout"] = remaining_ms
-                        result = await page.screenshot(**kwargs)
+            with measure_stage("screenshot"):
+                if use_fast_png:
+                    screenshot_deadline = loop.time() + (kwargs["timeout"] / 1000)
+                    async with asyncio.timeout_at(screenshot_deadline):
+                        result = await self._capture_fast_png(
+                            context, page, options, viewport, kwargs["clip"]
+                        )
                         if loop.time() > screenshot_deadline:
                             raise TimeoutError("screenshot deadline exceeded")
-            else:
-                result = await page.screenshot(**kwargs)
+                        if len(result) > self.config.RENDER_MAX_IMAGE_BYTES:
+                            # Release oversized fast PNG before capturing standard fallback within
+                            # the same shared screenshot deadline.
+                            result = b""
+                            remaining_ms = (screenshot_deadline - loop.time()) * 1000
+                            if remaining_ms <= 0:
+                                raise TimeoutError("screenshot deadline exceeded")
+                            kwargs["timeout"] = remaining_ms
+                            result = await page.screenshot(**kwargs)
+                            if loop.time() > screenshot_deadline:
+                                raise TimeoutError("screenshot deadline exceeded")
+                else:
+                    result = await page.screenshot(**kwargs)
             if len(result) > self.config.RENDER_MAX_IMAGE_BYTES:
                 raise RenderLimitError("encoded image exceeds configured byte limit",
                     budget="image_bytes", actual=len(result), limit=self.config.RENDER_MAX_IMAGE_BYTES)

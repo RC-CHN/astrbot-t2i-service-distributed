@@ -24,6 +24,19 @@ class Settings(BaseSettings):
     RENDER_QUEUE_TIMEOUT: float = Field(default=10, gt=0)
     RENDER_TIMEOUT: float = Field(default=30, gt=0)
     RENDER_ASSET_TIMEOUT_MS: int = Field(default=5000, ge=0)
+    RENDER_BUNDLED_ASSETS_ENABLED: bool = True
+    RENDER_ASSET_CACHE_ENABLED: bool = True
+    RENDER_ASSET_CACHE_HOSTS: str = (
+        "cdn.jsdelivr.net,fastly.jsdelivr.net,gcore.jsdelivr.net,unpkg.com,"
+        "cdnjs.cloudflare.com,fonts.gstatic.com,esm.sh,cdn.bootcdn.net,"
+        "lib.baomitu.com,npm.elemecdn.com"
+    )
+    RENDER_ASSET_CACHE_MAX_BYTES: int = Field(default=64 * 1024 * 1024, ge=0)
+    RENDER_ASSET_CACHE_MAX_ITEM_BYTES: int = Field(default=4 * 1024 * 1024, gt=0)
+    RENDER_ASSET_CACHE_MAX_ENTRIES: int = Field(default=1024, ge=0)
+    RENDER_ASSET_CACHE_TTL: float = Field(default=7200.0, gt=0)
+    RENDER_ASSET_CACHE_FETCH_TIMEOUT: float = Field(default=3.0, gt=0)
+    RENDER_ASSET_CACHE_MAX_CONCURRENT: int = Field(default=8, ge=1, le=64)
     RENDER_SCREENSHOT_TIMEOUT_MS: int = Field(default=10000, gt=0)
     RENDER_MAX_HTML_BYTES: int = Field(default=33554432, gt=0)
     RENDER_MAX_REQUEST_BYTES: int = Field(default=41943040, gt=0)

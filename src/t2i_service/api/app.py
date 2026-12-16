@@ -1,8 +1,10 @@
 import asyncio
 import secrets
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
+from itertools import chain
 
 import fastapi
 from fastapi.responses import JSONResponse, Response
@@ -18,6 +20,7 @@ from ..core.util import generate_data_path, get_image_lifetime, utf8_byte_length
 from ..observability.metrics import (
     METRICS_ENABLED,
     RENDER_INPUT_BYTES,
+    measure_stage,
     record_storage_operation,
 )
 from ..render import RenderError, RenderLimitError, ScreenshotOptions, Text2ImgRender
@@ -60,10 +63,15 @@ class GenerateRequest(BaseModel):
 
 
 async def _persist_image(object_key: str, data: bytes, media_type: str) -> bool:
-    cached, uploaded = await asyncio.gather(
-        cache.set(object_key, data, ttl=get_image_lifetime()),
-        storage_service.aio_put_bytes(object_key, data, media_type),
-    )
+    async def cache_image():
+        with measure_stage("redis_set"):
+            return await cache.set(object_key, data, ttl=get_image_lifetime())
+
+    async def upload_image():
+        with measure_stage("s3_put"):
+            return await storage_service.aio_put_bytes(object_key, data, media_type)
+
+    cached, uploaded = await asyncio.gather(cache_image(), upload_image())
     if not uploaded:
         logger.warning("S3 upload failed for {}; cached={}", object_key, cached)
     return bool(uploaded)
@@ -193,7 +201,8 @@ async def text2img_image(image_path: str):
         )
 
 
-_TEMPLATE_OFFLOAD_CHARS = 65536
+_TEMPLATE_OFFLOAD_CHARS = 65_536
+_TEMPLATE_SCAN_LIMIT = 65_536
 _template_executor: ThreadPoolExecutor | None = None
 
 
@@ -220,8 +229,40 @@ def _observe_input(source: str, text: str) -> None:
             RENDER_INPUT_BYTES.labels(source=source).observe(utf8_byte_length(text))
 
 
+def _template_data_exceeds_chars(data: dict, threshold: int) -> bool:
+    """Count text without copying wide containers or recursing into cycles."""
+    remaining = threshold
+    if remaining <= 0:
+        return True
+    seen: set[int] = set()
+    stack: list[Iterator[object]] = [iter((data,))]
+    # Also bound work for huge collections of numbers or empty strings.
+    for _ in range(_TEMPLATE_SCAN_LIMIT):
+        if not stack:
+            return False
+        try:
+            value = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        if isinstance(value, (str, bytes)):
+            remaining -= len(value)
+            if remaining <= 0:
+                return True
+        elif isinstance(value, (dict, list, tuple, set)) and id(value) not in seen:
+            seen.add(id(value))
+            children = chain.from_iterable(value.items()) if isinstance(value, dict) else iter(value)
+            stack.append(children)
+    return True  # Offload when the scan itself reaches its budget.
+
+
 async def _render_template(template: str, data: dict) -> str:
-    if len(template) >= _TEMPLATE_OFFLOAD_CHARS:
+    with measure_stage("template"):
+        if len(template) < _TEMPLATE_OFFLOAD_CHARS and not _template_data_exceeds_chars(
+            data, _TEMPLATE_OFFLOAD_CHARS
+        ):
+            return render.render_template(template, data)
+
         loop = asyncio.get_running_loop()
 
         async def _run():
@@ -230,7 +271,6 @@ async def _render_template(template: str, data: dict) -> str:
             )
 
         return await complete_before_cancel(_run())
-    return render.render_template(template, data)
 
 
 @app.post("/text2img/generate")

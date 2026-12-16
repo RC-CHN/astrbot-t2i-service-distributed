@@ -16,6 +16,7 @@ from ..observability.metrics import (
     HTTP_REQUESTS_IN_PROGRESS,
     METRICS_ENABLED,
     REQUEST_REJECTIONS,
+    measure_stage,
 )
 
 _HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
@@ -172,7 +173,8 @@ class RequestBudgetMiddleware:
             )
         self.active += 1
         try:
-            outcome = await self._read_body(receive)
+            with measure_stage("body_read"):
+                outcome = await self._read_body(receive)
             if outcome is None:
                 return
             if isinstance(outcome, tuple):

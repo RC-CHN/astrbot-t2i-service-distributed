@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.4.0 — 2026-12-16
+
+### 新特性与性能优化
+
+- **Layer 1 内置固定公共静态资源包**：随镜像打包 30 个经 SHA-384 强校验的 AstrBot 模板核心公开资源（合计 `862.4 KiB`，含 `marked@16.4.2`、`katex@0.16.10` JS/CSS 及全部 20 个 `.woff2` 字体、`Outfit` 字体 CSS 与 2 个 `.woff2`、`MiSans@4.1.0` Regular/Bold CSS、`astrbot-logo.svg`），在 Playwright `route_resource` 中按精确 URL 毫秒级直接 `route.fulfill`，彻底消除 Google Fonts / jsDelivr 抖动导致的 5s+ 阻塞及 Marked 加载失败引发的空白图问题。
+- **Layer 2 通用公共 CDN 有界 LRU 缓存**：面向 AstrBot 插件的外部静态资源与 MiSans 中文字体分片，新增独立无 Cookie `aiohttp` 拉取器与每 worker 有界内存 LRU（默认 `64 MiB` / `1024` 条 / 单项 `4 MiB` / TTL 上限 `7200s`），内置直连 DNS 私网/回环/元数据 IP 拦截（SSRF 防护）、禁自动重定向、头预检 + `Access-Control-Allow-Origin: *` 强校验（防止 Playwright 改写 CORS）、流式字节上限防下载期 OOM 及取消隔离的 singleflight 并发去重。
+- **真实 AstrBot 模板提速效果**（`base.html`，`jpeg q=40`，实测真实 Chromium）：
+  - 不改 AstrBot 客户端（含 2.46 MB Shiki）：热态均耗时从 `4,693 ms`（冷启动 `10,597 ms`）降至 **`699 ms`（稳态 `~580–600 ms`，提速 6.7×–8×）**，MiSans 字体分片命中 LRU 仅占 `294 KB`。
+  - 配合无 Shiki 模板：热态均耗时从 `5,771 ms` 降至 **`188 ms`（提速 30.7×）**。
+- **渲染阶段耗时指标与缓存观测**：新增低基数 Prometheus 指标 `t2i_stage_duration_seconds`（覆盖 `body_read` / `template` / `context_create` / `set_content` / `asset_wait` / `screenshot` / `redis_set` / `s3_put` 8 个阶段）、`t2i_asset_cache_requests_total`、`t2i_asset_cache_bytes`、`t2i_asset_cache_entries` 与 `t2i_template_cache_requests_total`。
+- **大 `tmpldata` 模板线程卸载**：`_render_template()` 除检查模板字符串长度外，新增有界防环迭代扫描 `tmpldata` 中的大字符串/字节字段，避免短模板配大变量（如 `tmpldata.shiki_runtime`）阻塞事件循环。
+
+### 升级说明
+
+- **默认开启，零配置兼容**：`RENDER_BUNDLED_ASSETS_ENABLED=true` 与 `RENDER_ASSET_CACHE_ENABLED=true` 默认启用；所有命中缓存的子资源仍计入 `RENDER_MAX_RESOURCE_REQUESTS`。
+- **可调白名单与容量**：通过 `RENDER_ASSET_CACHE_HOSTS` 追加自定义公共 CDN 域名（或设为 `*` 放开所有公网 HTTPS，仍保留私网 IP 拦截与 `public` + `ACAO: *` 校验）；通过 `RENDER_ASSET_CACHE_MAX_BYTES` / `RENDER_ASSET_CACHE_MAX_ENTRIES` 按 Pod 内存灵活扩容。
+
+### 验证
+
+249 项单元、API、静态资源安全/缓存、指标与真实 Chromium 回归测试全部通过（含完全断网下 Marked + KaTeX SRI + Outfit 字体逐像素渲染验证）。
+
+```sh
+pip install -r requirements.txt httpx==0.28.1 pytest==9.0.2
+python -m playwright install --with-deps --only-shell chromium
+RUN_BROWSER_TESTS=1 python -m pytest tests -q
+```
+
+镜像：`ghcr.io/rc-chn/astrbot-t2i-service-distributed:0.4.0`。
+
 ## v0.3.0 — 2026-12-16
 
 ### 新特性与性能优化

@@ -13,6 +13,7 @@ import pytest
 from t2i_service.api import app
 from t2i_service.config import Settings
 from t2i_service.render import Text2ImgRender, ScreenshotOptions, RenderLimitError, RenderBusyError
+from t2i_service.render.assets import AssetResolution
 
 pytestmark = pytest.mark.skipif(os.getenv("RUN_BROWSER_TESTS") != "1", reason="real Chromium tests are opt-in")
 
@@ -174,8 +175,7 @@ def test_http_accepts_large_valid_embedded_data_uri():
     asyncio.run(scenario())
 
 
-def _decode_png_rgba_first_pixel_and_hash(image: bytes) -> tuple[tuple[int, int], int, bytes, bytes]:
-    """Parse IHDR + IDAT via stdlib zlib to verify actual pixel transparency and RGBA parity."""
+def _decode_png_pixels(image: bytes) -> tuple[tuple[int, int], int, bytes]:
     assert image.startswith(b"\x89PNG\r\n\x1a\n")
     pos = 8
     width = height = color_type = 0
@@ -221,8 +221,76 @@ def _decode_png_rgba_first_pixel_and_hash(image: bytes) -> tuple[tuple[int, int]
                 row[i] = (row[i] + pr) & 0xFF
         pixels.extend(row)
         prev = row
+    return (width, height), color_type, bytes(pixels)
+
+
+def _decode_png_rgba_first_pixel_and_hash(image: bytes) -> tuple[tuple[int, int], int, bytes, bytes]:
     import hashlib
+    (width, height), color_type, pixels = _decode_png_pixels(image)
+    bpp = 4 if color_type == 6 else 3
     return (width, height), color_type, hashlib.sha256(pixels).digest(), bytes(pixels[:bpp])
+
+
+def test_bundled_astrbot_markdown_math_and_outfit_offline():
+    html = r"""<!doctype html>
+    <link rel="stylesheet" crossorigin="anonymous"
+      href="https://fonts.googleapis.com/css2?family=Outfit:wght@400..700&amp;display=swap">
+    <link rel="stylesheet" crossorigin="anonymous"
+      href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css"
+      integrity="sha384-wcIxkf4k558AjM3Yz3BBFQUbk/zgIYC2R0QpeeYb+TwlBVMrlgLqwRjRtGZiK7ww">
+    <script crossorigin="anonymous" src="https://cdn.jsdelivr.net/npm/marked@16.4.2/lib/marked.umd.js"
+      integrity="sha384-SIgPzdreGEWG7eadwygSU+kb05fTwy7pw+JvOJ2VwHUqxs9fwzuRzHol8lzPDkRl"></script>
+    <script crossorigin="anonymous" src="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.js"
+      integrity="sha384-hIoBPJpTUs74ddyc4bFZSM1TVlQDA60VBbJS0oA934VSz82sBx1X7kSx2ATBDIyd"></script>
+    <script crossorigin="anonymous" src="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/contrib/auto-render.min.js"
+      integrity="sha384-43gviWU0YVjaDtb/GhzOouOXtZMP/7XUzwPTstBeZFe/+rCMvRwr4yROQP43s0Xk"></script>
+    <style>
+      h1 { font: 700 40px Outfit }
+      .loaded h1 { color: #d02233 }
+      .katex-html { color: #2244ee; font-size: 40px }
+    </style>
+    <article></article><div id="math">\(E = mc^2\)</div>
+    <img hidden src="https://external.invalid/avatar.png">
+    <script>
+      document.querySelector('article').innerHTML = marked.parse('# AstrBot');
+      renderMathInElement(document.getElementById('math'));
+      document.fonts.load('700 40px Outfit').then(faces => {
+        if (faces.length) document.body.classList.add('loaded');
+      });
+    </script>"""
+
+    async def scenario():
+        render = Text2ImgRender(Settings(_env_file=None, RENDER_ASSET_CACHE_ENABLED=False))
+        resolve = render.asset_resolver.resolve
+        served = set()
+
+        async def offline(url, *args, **kwargs):
+            result = await resolve(url, *args, **kwargs)
+            if result.tier != "bundled":
+                return AssetResolution("abort")
+            served.add(url)
+            return result
+
+        try:
+            with (
+                patch.object(render.asset_resolver, "may_handle", return_value=True),
+                patch.object(render.asset_resolver, "resolve", offline),
+            ):
+                image = await render.html2pic_bytes(
+                    html, ScreenshotOptions(viewport_width=360, viewport_height=220)
+                )
+            assert any("/outfit/" in url and url.endswith(".woff2") for url in served)
+            assert any("/fonts/KaTeX_" in url for url in served)
+            size, color_type, pixels = _decode_png_pixels(image)
+            assert size == (360, 220)
+            stride = 4 if color_type == 6 else 3
+            # Each color requires the corresponding generated DOM and loaded styles.
+            for color in (b"\xd0\x22\x33", b"\x22\x44\xee"):
+                assert sum(pixels[i:i+3] == color for i in range(0, len(pixels), stride)) > 50
+        finally:
+            await render.terminate()
+
+    asyncio.run(scenario())
 
 
 def test_fast_png_matches_standard_dimensions_and_dpr_and_transparency():

@@ -20,7 +20,10 @@ from prometheus_client import (
 from t2i_service.api import middleware
 from t2i_service.config import Settings
 from t2i_service.observability import metrics
+from t2i_service.render import Text2ImgRender, engine
 from t2i_service.storage import RedisImageCache
+
+from .test_resource_limits import fake_driver
 
 api = import_module("t2i_service.api.app")
 
@@ -49,8 +52,12 @@ from fastapi.testclient import TestClient
 from prometheus_client import generate_latest
 from t2i_service.api import app
 from t2i_service.config import settings
+from t2i_service.observability import metrics
 
 assert settings.METRICS_ENABLED == (os.environ["METRICS_ENABLED"] == "true")
+metrics.record_stage_duration("screenshot", 0.1)
+metrics.record_asset_cache("lru", "hit")
+metrics.record_template_cache("miss")
 client = TestClient(app)
 assert client.get("/healthz").status_code == 200
 response = client.get("/metrics")
@@ -59,6 +66,11 @@ if settings.METRICS_ENABLED:
     assert response.headers["content-type"].startswith("text/plain")
     assert b't2i_http_requests_total{method="GET",route="/healthz",status_code="200"} 1.0' in response.content
     assert b't2i_http_requests_in_progress{method="GET"} 0.0' in response.content
+    assert b't2i_stage_duration_seconds_count{stage="screenshot"} 1.0' in response.content
+    assert b't2i_asset_cache_requests_total{result="hit",tier="lru"} 1.0' in response.content
+    assert b't2i_template_cache_requests_total{result="miss"} 1.0' in response.content
+    assert b't2i_asset_cache_entries 0.0' in response.content
+    assert b't2i_asset_cache_bytes 0.0' in response.content
 else:
     assert response.status_code == 404
     assert b"t2i_" not in generate_latest()
@@ -66,6 +78,76 @@ else:
     src = Path(__file__).resolve().parents[1] / "src"
     env = dict(os.environ, METRICS_ENABLED=enabled, METRICS_TOKEN="", PYTHONPATH=str(src))
     subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=15)
+
+
+@pytest.mark.parametrize("encoding", ["default", "fast"])
+def test_all_generation_stages_observed_once(client, monkeypatch, encoding):
+    registry = CollectorRegistry()
+    histogram = Histogram("stage_seconds", "Duration", ("stage",), registry=registry)
+    monkeypatch.setattr(metrics, "METRICS_ENABLED", True)
+    monkeypatch.setattr(metrics, "RENDER_STAGE_DURATION", histogram)
+    renderer = Text2ImgRender(Settings(_env_file=None))
+    monkeypatch.setattr(api, "render", renderer)
+    monkeypatch.setattr(renderer, "_capture_fast_png", AsyncMock(return_value=b"png"))
+    starter, *_ = fake_driver()
+    monkeypatch.setattr(engine, "async_playwright", lambda: starter)
+    response = client.post("/text2img/generate", json={
+        "tmpl": "Hello {{ name }}", "tmpldata": {"name": "private"},
+        "json": True, "options": {"encoding": encoding},
+    })
+    assert response.status_code == 200
+    expected = {
+        "body_read", "template", "context_create", "set_content",
+        "asset_wait", "screenshot", "redis_set", "s3_put",
+    }
+    counts = {
+        s.labels["stage"]: s.value for f in registry.collect()
+        for s in f.samples if s.name == "stage_seconds_count"
+    }
+    assert counts == dict.fromkeys(expected, 1)
+    assert b"private" not in generate_latest(registry)
+
+
+def test_cache_outcomes_and_gauges(monkeypatch):
+    from .test_assets import MARKED, resolve, resolver_with
+
+    registry = CollectorRegistry()
+    monkeypatch.setattr(metrics, "METRICS_ENABLED", True)
+    monkeypatch.setattr(metrics, "ASSET_CACHE_REQUESTS",
+                        Counter("asset", "Assets", ("tier", "result"), registry=registry))
+    monkeypatch.setattr(metrics, "TEMPLATE_CACHE_REQUESTS",
+                        Counter("template", "Templates", ("result",), registry=registry))
+    monkeypatch.setattr(metrics, "ASSET_CACHE_ENTRIES", Gauge("entries", "Count", registry=registry))
+    monkeypatch.setattr(metrics, "ASSET_CACHE_BYTES", Gauge("size", "Size", registry=registry))
+    monkeypatch.setattr(engine, "_TEMPLATE_CACHE", engine.OrderedDict())
+    monkeypatch.setattr(engine, "_TEMPLATE_CACHE_BYTES", 0)
+    renderer = Text2ImgRender()
+    sample = registry.get_sample_value
+    for _ in range(2):
+        renderer.render_template("{{ name }}", {"name": "private"})
+    monkeypatch.setattr(engine, "_TEMPLATE_CACHE_MAX_ITEM_BYTES", 100)
+    renderer.render_template("x" * 200, {})
+    for result in ("hit", "miss", "bypass"):
+        assert sample("template_total", {"result": result}) == 1
+
+    async def scenario():
+        resolver = resolver_with()
+        await resolve(resolver, MARKED)
+        await resolve(resolver)
+        await resolve(resolver)
+        await resolve(resolver, headers={"Cookie": "private"})
+        resolver._session.get.side_effect = TimeoutError()
+        await resolve(resolver, MARKED + "?variant")
+        assert sample("asset_total", {"tier": "bundled", "result": "hit"}) == 1
+        for result in ("hit", "miss", "bypass", "error"):
+            assert sample("asset_total", {"tier": "lru", "result": result}) == 1
+        assert sample("size") == 4 and sample("entries") == 1
+        await resolver.close()
+        assert sample("size") == sample("entries") == 0
+        assert b"private" not in generate_latest(registry)
+        assert b"https://" not in generate_latest(registry)
+
+    asyncio.run(scenario())
 
 
 @pytest.fixture

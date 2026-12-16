@@ -1,0 +1,364 @@
+{
+  "version": 1,
+  "assets": [
+    {
+      "url": "https://cdn.jsdelivr.net/npm/marked@16.4.2/lib/marked.umd.js",
+      "path": "marked-16.4.2/marked.umd.js",
+      "content_type": "application/javascript; charset=utf-8",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-SIgPzdreGEWG7eadwygSU+kb05fTwy7pw+JvOJ2VwHUqxs9fwzuRzHol8lzPDkRl",
+      "bytes": 41042,
+      "license": "MIT (markedjs/marked)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.js",
+      "path": "katex-0.16.10/katex.min.js",
+      "content_type": "application/javascript; charset=utf-8",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-hIoBPJpTUs74ddyc4bFZSM1TVlQDA60VBbJS0oA934VSz82sBx1X7kSx2ATBDIyd",
+      "bytes": 275309,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/contrib/auto-render.min.js",
+      "path": "katex-0.16.10/auto-render.min.js",
+      "content_type": "application/javascript; charset=utf-8",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-43gviWU0YVjaDtb/GhzOouOXtZMP/7XUzwPTstBeZFe/+rCMvRwr4yROQP43s0Xk",
+      "bytes": 3481,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css",
+      "path": "katex-0.16.10/katex.min.css",
+      "content_type": "text/css; charset=utf-8",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-wcIxkf4k558AjM3Yz3BBFQUbk/zgIYC2R0QpeeYb+TwlBVMrlgLqwRjRtGZiK7ww",
+      "bytes": 23197,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/misans@4.1.0/lib/Normal/MiSans-Regular.min.css",
+      "path": "misans-4.1.0/MiSans-Regular.min.css",
+      "content_type": "text/css; charset=utf-8",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-bQgmI3Rkcwo1zb+hoC24GUVAV1lRkfjmmlBs7zei/dTcw5Vs8isD205mxao8McKH",
+      "bytes": 87447,
+      "license": "MiSans Font License (Xiaomi)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/misans@4.1.0/lib/Normal/MiSans-Bold.min.css",
+      "path": "misans-4.1.0/MiSans-Bold.min.css",
+      "content_type": "text/css; charset=utf-8",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-UBvgT7tAKJxRMTR9Fxht/sV6b5gdffhNiQVg9BqrJdgpz5dOcqWHjBt23mTqnXNg",
+      "bytes": 87147,
+      "license": "MiSans Font License (Xiaomi)"
+    },
+    {
+      "url": "https://fonts.googleapis.com/css2?family=Outfit:wght@400..700&display=swap",
+      "path": "outfit/outfit.css",
+      "content_type": "text/css; charset=utf-8",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-RVDFZziTAUb7JKnv+bJEgXXUp0bgzPaRMInSQ2AiuwVY3CsgZ3so0NTvoIfba4R9",
+      "bytes": 839,
+      "license": "SIL OFL 1.1 (Outfit)"
+    },
+    {
+      "url": "https://cf.s3.soulter.top/astrbot-logo.svg",
+      "path": "astrbot/astrbot-logo.svg",
+      "content_type": "image/svg+xml",
+      "headers": {
+        "X-Content-Type-Options": "nosniff"
+      },
+      "sha384": "sha384-DYh2Wh9obWDmGz8RtKrA6hDVjBg8LjayeFaftosZkdqkch+jREyVWAt5F2o70PQM",
+      "bytes": 57717,
+      "license": "AstrBot"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_AMS-Regular.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_AMS-Regular.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-PY9KakbvJJoGRFr9TsImY6e9PzVmMRFtphQ0xTPhQj7VgIR9nnPXP2nA4P49sNux",
+      "bytes": 28076,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Caligraphic-Bold.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Caligraphic-Bold.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-GhFwF3Lk94gRRX3fKvK8qVRIaPRKBawaOWoLpTeJCC1rYaTrY7A8sjVjyaJCdvb0",
+      "bytes": 6912,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Caligraphic-Regular.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Caligraphic-Regular.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-0LpsQdZ8FRkW+0vIhMl+kNMsgYPhTA7pbCJDt43k6AHTpq7dv67sLl+bIaMuOiON",
+      "bytes": 6908,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Fraktur-Bold.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Fraktur-Bold.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-23N9yDc6628Shv+2pdeDIDYIXemJPKfZaANtneHGjhBoaxqeQsZQFBRLj+0/drG9",
+      "bytes": 11348,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Fraktur-Regular.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Fraktur-Regular.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-N4B5/o3aSwC8EE7MIGghu2mB6cSIwYHNyiY9bhuVnozyLoHpYT+VEEjdYqJ+7mN7",
+      "bytes": 11316,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Main-Bold.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Main-Bold.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-MnzwPa3V5+Sly78huHTxfNszB+vQQmvhX4O4+m3UZ7LzQoA9wxEhsgxQsvW1y8dV",
+      "bytes": 25324,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Main-BoldItalic.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Main-BoldItalic.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-XtHiL6YLLShFl6oq2ZOcqTQBsloU+AvJDaGE7Xz/76bt4BWZuJn8tsj7dHnKndKi",
+      "bytes": 16780,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Main-Italic.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Main-Italic.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-pZ+saBD2/qiUjsKqk1z1NqixWQMZGxYCRcit0Dqfscp5Mj2xUX8bxMm8iKOYsAsQ",
+      "bytes": 16988,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Main-Regular.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Main-Regular.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-K4rU/m6R4ygdFA2s4iphVuNOm4ksiQlo7BPut2DKbuGQFsmOTsh1vie2QdS8+qD/",
+      "bytes": 26272,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Math-BoldItalic.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Math-BoldItalic.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-/bG/IuB65SsDidFgz28e7vwT1pxHih+EkPgQpjqmDVtOaSsPi/CXI7uT4nJnozAI",
+      "bytes": 16400,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Math-Italic.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Math-Italic.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-ahAgpD3waV7F+QiHuM0WaQnVF/FMS0RXhS0dsThbGBuwv3RPHoxvT/8UGwzyOATH",
+      "bytes": 16440,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_SansSerif-Bold.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_SansSerif-Bold.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-FWRmzdMUcxpbgWzOqA1THk/7QOuMshS6cTUeprW3TVnzjVrGnO9oCvWhE9lEwgGX",
+      "bytes": 12216,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_SansSerif-Italic.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_SansSerif-Italic.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-cIAn4buHZvRkXL5LFuK8pAPVzxv0niY78zTOBRHvRmalHZh9IYFAzZQPwNnHj05g",
+      "bytes": 12028,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_SansSerif-Regular.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_SansSerif-Regular.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-hFb2fFUxKsM3r80syP3hRUPdmRjMS09eYDF7almTU926xWabYjc1wdbrC7CaV5N/",
+      "bytes": 10344,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Script-Regular.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Script-Regular.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-A6AdZ/mywRJao07EiGdwk4swWZyx+X1pi9aYMAdEYNUcIzbZzbrOlEnIBFn2tUvI",
+      "bytes": 9644,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Size1-Regular.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Size1-Regular.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-vXXP3yBdT6+htUbz5gNLFqA/PE6AUmW++GDGZTnxOaHX2IFPIG1ie1qo3Ra6QXHy",
+      "bytes": 5468,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Size2-Regular.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Size2-Regular.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-hCKAtKJzh4FhbOKEWInGgZoaS+sek0VFv7B866K51w2+KRZ5E6GJcpWQHbEPGPZz",
+      "bytes": 5208,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Size3-Regular.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Size3-Regular.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-dJES0vnXQqt06SV8gVM87Qsddvp2jjMCSjJ/jfADNWOP1feq4AqxkHeo/HZRTeya",
+      "bytes": 3624,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Size4-Regular.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Size4-Regular.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-N0i7aW7M3/ioHKtRjR78Td+YATjbmUh0waMuUQOjBtv/bp4qTWd58I4etzZ71USy",
+      "bytes": 4928,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/fonts/KaTeX_Typewriter-Regular.woff2",
+      "path": "katex-0.16.10/fonts/KaTeX_Typewriter-Regular.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-EwGF1si4JOX2592vVUMe7CnToRBlq2lo+w+8tVWLrJW5ZiwBuSry7Ozgs+cGHjmB",
+      "bytes": 13568,
+      "license": "MIT (KaTeX/KaTeX)"
+    },
+    {
+      "url": "https://fonts.gstatic.com/s/outfit/v15/QGYvz_MVcBeNP4NJtEtq.woff2",
+      "path": "outfit/QGYvz_MVcBeNP4NJtEtq.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-yhrnzRbOQNwc0xaS05nu17PuV8clYrZA6VLthEVp7Oi4UrjULC0UQHbU1p670/oN",
+      "bytes": 32292,
+      "license": "SIL OFL 1.1 (Outfit)"
+    },
+    {
+      "url": "https://fonts.gstatic.com/s/outfit/v15/QGYvz_MVcBeNP4NJuktqQ4E.woff2",
+      "path": "outfit/QGYvz_MVcBeNP4NJuktqQ4E.woff2",
+      "content_type": "font/woff2",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*"
+      },
+      "sha384": "sha384-7R9h3hqIBfw/pDH9u5vjo9l9iQRNGQXdx7OSXxETf7Yi8RWpwRiNqL+0tuiQ5yjW",
+      "bytes": 14808,
+      "license": "SIL OFL 1.1 (Outfit)"
+    }
+  ]
+}

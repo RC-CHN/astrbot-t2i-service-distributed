@@ -1,6 +1,7 @@
 """Tests for the FastAPI endpoints."""
 
 import io
+import threading
 import pytest
 from unittest.mock import patch, AsyncMock
 
@@ -231,6 +232,42 @@ def test_generate_accepts_as_json_field_name(client):
     response = client.post("/text2img/generate", json={"html": "hello", "as_json": True})
     assert response.status_code == 200
     assert response.json()["data"]["id"]
+
+
+@pytest.mark.parametrize("large", [True, False])
+def test_short_template_offloads_large_nested_data_only(client, mock_render, large):
+    from t2i_service.api.app import _TEMPLATE_OFFLOAD_CHARS
+
+    threads = []
+
+    def capture_thread(template, data):
+        threads.append(threading.current_thread().name)
+        return "ok"
+
+    mock_render.render_template.side_effect = capture_thread
+    size = _TEMPLATE_OFFLOAD_CHARS // 2 if large else 10
+    response = client.post("/text2img/generate", json={
+        "tmpl": "{{ rows }}",
+        "tmpldata": {"rows": [{"body": "a" * size}, {"body": "b" * size}]},
+    })
+    assert response.status_code == 200
+    assert len(threads) == 1
+    assert threads[0].startswith("t2i-tmpl") is large
+
+
+def test_template_data_scan_is_bounded_and_cycle_safe():
+    from t2i_service.api.app import _template_data_exceeds_chars
+
+    shared = [(b"abc", {"xy"})]
+    data = {"k": [shared, shared]}
+    shared.append(data)
+    assert _template_data_exceeds_chars(data, 6)
+    assert not _template_data_exceeds_chars(data, 7)
+    deep = ["x" * 10]
+    for _ in range(2000):
+        deep = [deep]
+    assert _template_data_exceeds_chars({"key": deep}, 10)
+    assert _template_data_exceeds_chars({"numbers": [1] * 100_000}, 65_536)
 
 
 def test_dependency_monitor_recovers_renderer_without_incoming_requests(mock_render, mock_storage, mock_cache):

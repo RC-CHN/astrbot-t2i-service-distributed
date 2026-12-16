@@ -539,7 +539,7 @@ def test_total_deadline_cleans_context():
         async def stuck(**kwargs):
             await asyncio.sleep(100)
         page.screenshot.side_effect = stuck
-        render = Text2ImgRender(config(RENDER_TIMEOUT=0.02))
+        render = Text2ImgRender(config(RENDER_TIMEOUT=0.1))
         with patch("t2i_service.render.engine.async_playwright", return_value=starter):
             with pytest.raises(RenderTimeoutError):
                 await render.html2pic_bytes("hi", ScreenshotOptions())
